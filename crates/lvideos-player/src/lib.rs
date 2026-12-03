@@ -15,16 +15,23 @@ pub mod tracks;
 /// display-resampled interpolated playback.
 pub const DEFAULT_MPV_OPTIONS: &[(&str, &str)] = &[
     ("hwdec", "auto-safe"),
-    ("vo", "gpu-next"),
+    // Render into the GTK GLArea via mpv_render_context — vo must stay
+    // libmpv, otherwise mpv creates its own Wayland window next to the UI.
+    ("vo", "libmpv"),
     ("profile", "high-quality"),
     ("tone-mapping", "spline"),
     ("video-sync", "display-resample"),
     ("interpolation", "yes"),
-    ("gpu-context", "waylandvk"),
     ("keep-open", "yes"),
     ("idle", "yes"),
     ("sub-auto", "fuzzy"),
     ("terminal", "no"),
+
+    // Bufory demuxera: domyślne 150/75 MiB RAM; lokalne pliki nie potrzebują
+    // tak głębokiego bufora, jakość obrazu nie zmienia się ani o bit.
+    ("demuxer-max-bytes", "48MiB"),
+    ("demuxer-max-back-bytes", "16MiB"),
+
 ];
 
 /// Formats seconds as `m:ss` / `h:mm:ss`; `None` renders as `--:--`.

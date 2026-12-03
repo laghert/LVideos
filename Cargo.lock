@@ -532,6 +532,7 @@ dependencies = [
  "anyhow",
  "gtk4",
  "libadwaita",
+ "libc",
  "lvideos-player",
  "pkg-config",
  "serde_json",
