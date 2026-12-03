@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=LVideos
+GenericName=Video Player
+Comment=CrystalDE video player — libmpv + libplacebo, HDR tone mapping, MPRIS
+Comment[pl]=Odtwarzacz wideo CrystalDE — libmpv + libplacebo, tonowanie HDR, MPRIS
+Exec=lvideos %U
+Icon=dev.crystalde.LVideos
+Terminal=false
+Categories=GTK;GNOME;AudioVideo;Video;Player;Core;
+Keywords=video;movie;player;film;media;crystalde;mpv;
+Keywords[pl]=wideo;film;odtwarzacz;multimedia;crystalde;mpv;
+StartupNotify=true
+StartupWMClass=dev.crystalde.LVideos
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-msvideo;video/quicktime;video/mpeg;video/x-flv;video/ogg;video/mp2t;video/x-ms-wmv;application/x-matroska;

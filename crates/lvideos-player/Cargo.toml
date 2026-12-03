@@ -1,0 +1,20 @@
+[package]
+name = "lvideos-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "libmpv backend wrapper and playlist model for LVideos"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dependencies.tokio]
+version = "1"
+default-features = false
+features = ["sync"]
+
+[build-dependencies]
+pkg-config = "0.3"
