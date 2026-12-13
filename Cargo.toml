@@ -1,31 +1,33 @@
-[workspace]
-resolver = "3"
-members = [
-    "crates/lvideos-player",
-    "crates/lvideos-desktop",
-]
-
-[workspace.package]
-version = "0.1.0"
+[package]
+name = "lvideos"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
+description = "LVideos — native GTK4/Libadwaita video player for CrystalDE using Loafer19/vivi libmpv2 backend"
 
-[workspace.dependencies]
-lvideos-player = { path = "crates/lvideos-player" }
+[[bin]]
+name = "lvideos"
+path = "src/main.rs"
 
-anyhow = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+[dependencies]
 gtk4 = { version = "0.11", features = ["v4_14"] }
 libadwaita = { version = "0.9", features = ["v1_6"] }
-zbus = "6"
-tokio = { version = "1", features = ["rt", "sync"] }
+libmpv2 = "4.1"
+libmpv2-sys = "4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+walkdir = "2.5"
+libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+libloading = "0.8"
 
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.release]
-lto = false
+opt-level = 3
+lto = "thin"
 codegen-units = 1
 strip = true
