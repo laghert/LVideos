@@ -1,16 +1,47 @@
 //! Native Libadwaita side panel: Queue, Tracks & Subs, Chapters & Bookmarks, Video & Audio FX.
 
+use calcite::segmented::{Item as Segment, Segmented};
 use crate::backend::{abloop, bookmarks, fx, player::Player, store, suboffset};
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
+
+fn schedule_fx_save(
+    fx_state: &Rc<RefCell<fx::FxState>>,
+    save_source: &Rc<RefCell<Option<glib::SourceId>>>,
+) {
+    if let Some(id) = save_source.borrow_mut().take() {
+        id.remove();
+    }
+    let st = fx_state.clone();
+    let src = save_source.clone();
+    let id = glib::timeout_add_local_once(Duration::from_millis(250), move || {
+        *src.borrow_mut() = None;
+        st.borrow().save();
+    });
+    *save_source.borrow_mut() = Some(id);
+}
+
+#[derive(Default)]
+struct ListSnapshots {
+    queue: Vec<(String, bool)>,
+    audio: Vec<(i64, String, bool)>,
+    subs: Vec<(i64, String, bool)>,
+    devices: (String, Vec<(String, String)>),
+    chapters: Vec<(String, u64)>,
+    bookmarks_key: String,
+    bookmarks: Vec<(String, u64)>,
+}
 
 pub struct SidebarUi {
     pub root: adw::ToolbarView,
     pub stack: adw::ViewStack,
     // Queue
+    queue_stack: gtk4::Stack,
     queue_list: gtk4::ListBox,
     shuffle_btn: gtk4::ToggleButton,
     repeat_btn: gtk4::ToggleButton,
@@ -19,7 +50,6 @@ pub struct SidebarUi {
     sub_list: gtk4::ListBox,
     device_list: gtk4::ListBox,
     sub_delay_lbl: gtk4::Label,
-    audio_delay_lbl: gtk4::Label,
     // Chapters & Bookmarks
     ab_status_lbl: gtk4::Label,
     bookmarks_list: gtk4::ListBox,
@@ -33,6 +63,7 @@ pub struct SidebarUi {
     eq_preamp: gtk4::Scale,
     eq_bands: Vec<gtk4::Scale>,
     fx_guard: Rc<std::cell::Cell<bool>>,
+    snapshots: RefCell<ListSnapshots>,
 }
 
 impl SidebarUi {
@@ -45,42 +76,50 @@ impl SidebarUi {
         on_close: Rc<dyn Fn()>,
     ) -> Rc<Self> {
         let fx_guard = Rc::new(std::cell::Cell::new(false));
+        let fx_save_src: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let stack = adw::ViewStack::new();
 
         // --- TAB 1: QUEUE ---
-        let queue_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let queue_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         queue_box.set_margin_top(10);
         queue_box.set_margin_bottom(12);
         queue_box.set_margin_start(12);
         queue_box.set_margin_end(12);
 
-        let q_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let q_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let q_title = gtk4::Label::new(Some("Up Next"));
+        q_title.set_css_classes(&["heading"]);
+        q_title.set_xalign(0.0);
+        q_title.set_valign(gtk4::Align::Center);
+        q_title.set_margin_start(6);
+        q_bar.append(&q_title);
+        let q_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        q_spacer.set_hexpand(true);
+        q_bar.append(&q_spacer);
+
         let add_btn = gtk4::Button::builder()
             .icon_name("list-add-symbolic")
-            .label("Files")
-            .css_classes(["flat"])
+            .tooltip_text("Add files to the queue")
+            .css_classes(["flat", "circular"])
             .build();
         let shuffle_btn = gtk4::ToggleButton::builder()
             .icon_name("media-playlist-shuffle-symbolic")
             .tooltip_text("Shuffle")
-            .css_classes(["flat"])
+            .css_classes(["flat", "circular"])
             .build();
         let repeat_btn = gtk4::ToggleButton::builder()
-            .icon_name("media-playlist-repeat-song-symbolic")
-            .tooltip_text("Repeat current")
-            .css_classes(["flat"])
+            .icon_name("media-playlist-repeat-symbolic")
+            .tooltip_text("Repeat current file")
+            .css_classes(["flat", "circular"])
             .build();
         let clear_btn = gtk4::Button::builder()
             .icon_name("edit-clear-all-symbolic")
             .tooltip_text("Clear queue")
-            .css_classes(["flat"])
+            .css_classes(["flat", "circular"])
             .build();
         q_bar.append(&add_btn);
         q_bar.append(&shuffle_btn);
         q_bar.append(&repeat_btn);
-        let q_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        q_spacer.set_hexpand(true);
-        q_bar.append(&q_spacer);
         q_bar.append(&clear_btn);
         queue_box.append(&q_bar);
 
@@ -93,7 +132,28 @@ impl SidebarUi {
             .vexpand(true)
             .child(&queue_list)
             .build();
-        queue_box.append(&q_scroll);
+
+        let queue_empty = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        queue_empty.set_halign(gtk4::Align::Center);
+        queue_empty.set_valign(gtk4::Align::Center);
+        queue_empty.set_margin_top(32);
+        queue_empty.set_margin_bottom(32);
+        let queue_empty_icon = gtk4::Image::from_icon_name("view-list-symbolic");
+        queue_empty_icon.set_pixel_size(32);
+        queue_empty_icon.set_css_classes(&["dim-label"]);
+        queue_empty.append(&queue_empty_icon);
+        let queue_empty_label = gtk4::Label::new(Some("Your queue is empty"));
+        queue_empty_label.set_css_classes(&["dim-label"]);
+        queue_empty.append(&queue_empty_label);
+        let queue_empty_hint = gtk4::Label::new(Some("Open files to add them here"));
+        queue_empty_hint.set_css_classes(&["caption", "dim-label"]);
+        queue_empty.append(&queue_empty_hint);
+
+        let queue_stack = gtk4::Stack::builder().vexpand(true).build();
+        queue_stack.add_named(&q_scroll, Some("list"));
+        queue_stack.add_named(&queue_empty, Some("empty"));
+        queue_stack.set_visible_child_name("empty");
+        queue_box.append(&queue_stack);
 
         let p_add = on_open_files.clone();
         add_btn.connect_clicked(move |_| p_add());
@@ -107,7 +167,10 @@ impl SidebarUi {
             } else {
                 "playlist-unshuffle"
             });
-            p_shuf.set(crate::backend::player::SHUFFLE_PROP, if on { "yes" } else { "no" });
+            p_shuf.set(
+                crate::backend::player::SHUFFLE_PROP,
+                if on { "yes" } else { "no" },
+            );
         });
         let p_rep = player.clone();
         repeat_btn.connect_toggled(move |b| {
@@ -131,13 +194,27 @@ impl SidebarUi {
         audio_group.add(&audio_list);
 
         let audio_delay_lbl = gtk4::Label::new(Some("0.0 s"));
-        audio_delay_lbl.set_css_classes(&["lvideos-time", "dim-label"]);
+        audio_delay_lbl.set_css_classes(&["lvideos-num", "dim-label"]);
+        audio_delay_lbl.set_width_chars(5);
+        audio_delay_lbl.set_xalign(1.0);
         let ad_row = adw::ActionRow::builder().title("Audio Delay").build();
-        let ad_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let ad_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         ad_box.set_valign(gtk4::Align::Center);
-        let ad_minus = gtk4::Button::builder().label("−0.1").css_classes(["flat"]).build();
-        let ad_zero = gtk4::Button::builder().label("0").css_classes(["flat"]).build();
-        let ad_plus = gtk4::Button::builder().label("+0.1").css_classes(["flat"]).build();
+        let ad_minus = gtk4::Button::builder()
+            .icon_name("value-decrease-symbolic")
+            .tooltip_text("−0.1 s")
+            .css_classes(["flat", "circular"])
+            .build();
+        let ad_zero = gtk4::Button::builder()
+            .icon_name("edit-undo-symbolic")
+            .tooltip_text("Reset audio delay")
+            .css_classes(["flat", "circular"])
+            .build();
+        let ad_plus = gtk4::Button::builder()
+            .icon_name("value-increase-symbolic")
+            .tooltip_text("+0.1 s")
+            .css_classes(["flat", "circular"])
+            .build();
         ad_box.append(&audio_delay_lbl);
         ad_box.append(&ad_minus);
         ad_box.append(&ad_zero);
@@ -146,14 +223,10 @@ impl SidebarUi {
         audio_group.add(&ad_row);
         tracks_page.add(&audio_group);
 
-        let sub_group = adw::PreferencesGroup::builder()
-            .title("Subtitles")
-            .build();
-        let load_sub_btn = gtk4::Button::builder()
-            .icon_name("list-add-symbolic")
-            .label("Load File")
-            .css_classes(["flat"])
-            .build();
+        let sub_group = adw::PreferencesGroup::builder().title("Subtitles").build();
+        let load_sub_btn = icon_text_button("document-open-symbolic", "Load");
+        load_sub_btn.set_tooltip_text(Some("Load an external subtitle file"));
+        load_sub_btn.add_css_class("flat");
         let sub_cb = on_open_sub.clone();
         load_sub_btn.connect_clicked(move |_| sub_cb());
         sub_group.set_header_suffix(Some(&load_sub_btn));
@@ -165,13 +238,27 @@ impl SidebarUi {
         sub_group.add(&sub_list);
 
         let sub_delay_lbl = gtk4::Label::new(Some("0.0 s"));
-        sub_delay_lbl.set_css_classes(&["lvideos-time", "dim-label"]);
+        sub_delay_lbl.set_css_classes(&["lvideos-num", "dim-label"]);
+        sub_delay_lbl.set_width_chars(5);
+        sub_delay_lbl.set_xalign(1.0);
         let sd_row = adw::ActionRow::builder().title("Subtitle Delay").build();
-        let sd_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let sd_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         sd_box.set_valign(gtk4::Align::Center);
-        let sd_minus = gtk4::Button::builder().label("−0.1").css_classes(["flat"]).build();
-        let sd_zero = gtk4::Button::builder().label("0").css_classes(["flat"]).build();
-        let sd_plus = gtk4::Button::builder().label("+0.1").css_classes(["flat"]).build();
+        let sd_minus = gtk4::Button::builder()
+            .icon_name("value-decrease-symbolic")
+            .tooltip_text("−0.1 s")
+            .css_classes(["flat", "circular"])
+            .build();
+        let sd_zero = gtk4::Button::builder()
+            .icon_name("edit-undo-symbolic")
+            .tooltip_text("Reset subtitle delay")
+            .css_classes(["flat", "circular"])
+            .build();
+        let sd_plus = gtk4::Button::builder()
+            .icon_name("value-increase-symbolic")
+            .tooltip_text("+0.1 s")
+            .css_classes(["flat", "circular"])
+            .build();
         sd_box.append(&sub_delay_lbl);
         sd_box.append(&sd_minus);
         sd_box.append(&sd_zero);
@@ -233,20 +320,15 @@ impl SidebarUi {
             });
         }
 
-        let tracks_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vexpand(true)
-            .child(&tracks_page)
-            .build();
         stack
-            .add_titled(&tracks_scroll, Some("tracks"), "Tracks")
+            .add_titled(&tracks_page, Some("tracks"), "Tracks")
             .set_icon_name(Some("media-view-subtitles-symbolic"));
 
         // --- TAB 3: CHAPTERS, A-B LOOP & BOOKMARKS ---
         let ch_page = adw::PreferencesPage::new();
 
         let ab_group = adw::PreferencesGroup::builder()
-            .title("A-B Loop & Frame Step")
+            .title("A-B Loop and Frame Step")
             .build();
         let ab_row = adw::ActionRow::builder().title("Loop Points").build();
         let ab_status_lbl = gtk4::Label::new(Some("Off"));
@@ -259,18 +341,23 @@ impl SidebarUi {
         ab_box.set_margin_bottom(6);
         let btn_a = gtk4::Button::builder().label("Set A").build();
         let btn_b = gtk4::Button::builder().label("Set B").build();
-        let btn_clr = gtk4::Button::builder().label("Clear").build();
+        let btn_clr = icon_text_button("edit-clear-symbolic", "Clear");
         let btn_fprev = gtk4::Button::builder()
-            .icon_name("media-skip-backward-symbolic")
-            .tooltip_text("Previous frame")
+            .icon_name("lvideos-frame-step-back-symbolic")
+            .tooltip_text("Previous frame (,)")
+            .css_classes(["flat", "circular"])
             .build();
         let btn_fnext = gtk4::Button::builder()
-            .icon_name("media-skip-forward-symbolic")
-            .tooltip_text("Next frame")
+            .icon_name("lvideos-frame-step-forward-symbolic")
+            .tooltip_text("Next frame (.)")
+            .css_classes(["flat", "circular"])
             .build();
         ab_box.append(&btn_a);
         ab_box.append(&btn_b);
         ab_box.append(&btn_clr);
+        let ab_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        ab_spacer.set_hexpand(true);
+        ab_box.append(&ab_spacer);
         ab_box.append(&btn_fprev);
         ab_box.append(&btn_fnext);
         ab_btn_row.set_child(Some(&ab_box));
@@ -278,14 +365,10 @@ impl SidebarUi {
         ab_group.add(&ab_btn_row);
         ch_page.add(&ab_group);
 
-        let bm_group = adw::PreferencesGroup::builder()
-            .title("Bookmarks")
-            .build();
-        let add_bm_btn = gtk4::Button::builder()
-            .icon_name("bookmark-new-symbolic")
-            .label("Add")
-            .css_classes(["flat"])
-            .build();
+        let bm_group = adw::PreferencesGroup::builder().title("Bookmarks").build();
+        let add_bm_btn = icon_text_button("bookmark-new-symbolic", "Add");
+        add_bm_btn.set_tooltip_text(Some("Bookmark the current position"));
+        add_bm_btn.add_css_class("flat");
         bm_group.set_header_suffix(Some(&add_bm_btn));
         let bookmarks_list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
@@ -294,9 +377,7 @@ impl SidebarUi {
         bm_group.add(&bookmarks_list);
         ch_page.add(&bm_group);
 
-        let ch_group = adw::PreferencesGroup::builder()
-            .title("Chapters")
-            .build();
+        let ch_group = adw::PreferencesGroup::builder().title("Chapters").build();
         let chapters_list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .css_classes(["boxed-list"])
@@ -343,13 +424,8 @@ impl SidebarUi {
             btn_fnext.connect_clicked(move |_| p.run("frame-step"));
         }
 
-        let ch_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vexpand(true)
-            .child(&ch_page)
-            .build();
         stack
-            .add_titled(&ch_scroll, Some("chapters"), "Chapters")
+            .add_titled(&ch_page, Some("chapters"), "Chapters")
             .set_icon_name(Some("view-pin-symbolic"));
 
         // --- TAB 4: VIDEO & AUDIO FX ---
@@ -359,8 +435,9 @@ impl SidebarUi {
             .title("Video Picture")
             .build();
         let vid_reset = gtk4::Button::builder()
-            .label("Reset")
-            .css_classes(["flat"])
+            .icon_name("edit-undo-symbolic")
+            .tooltip_text("Reset picture controls")
+            .css_classes(["flat", "circular"])
             .build();
         vid_group.set_header_suffix(Some(&vid_reset));
 
@@ -378,13 +455,14 @@ impl SidebarUi {
             scale.set_width_request(150);
             scale.set_valign(gtk4::Align::Center);
             scale.set_draw_value(true);
-            scale.set_value_pos(gtk4::PositionType::Left);
+            scale.set_value_pos(gtk4::PositionType::Right);
             row.add_suffix(&scale);
             vid_group.add(&row);
 
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             scale.connect_value_changed(move |s| {
                 if g.get() {
                     return;
@@ -401,7 +479,8 @@ impl SidebarUi {
                     _ => {}
                 }
                 st.apply_video(&p);
-                st.save();
+                drop(st);
+                schedule_fx_save(&fxs, &ss);
             });
             video_sliders.push((key, scale));
         }
@@ -411,6 +490,7 @@ impl SidebarUi {
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             deband_row.connect_active_notify(move |r| {
                 if g.get() {
                     return;
@@ -418,7 +498,8 @@ impl SidebarUi {
                 let mut st = fxs.borrow_mut();
                 st.deband = r.is_active();
                 st.apply_video(&p);
-                st.save();
+                drop(st);
+                schedule_fx_save(&fxs, &ss);
             });
         }
         vid_group.add(&deband_row);
@@ -433,6 +514,7 @@ impl SidebarUi {
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             aspect_row.connect_selected_notify(move |r| {
                 if g.get() {
                     return;
@@ -440,7 +522,8 @@ impl SidebarUi {
                 let mut st = fxs.borrow_mut();
                 st.aspect_index = r.selected() as usize;
                 st.apply_video(&p);
-                st.save();
+                drop(st);
+                schedule_fx_save(&fxs, &ss);
             });
         }
         vid_group.add(&aspect_row);
@@ -451,8 +534,9 @@ impl SidebarUi {
             .title("Audio Equalizer")
             .build();
         let eq_reset = gtk4::Button::builder()
-            .label("Reset")
-            .css_classes(["flat"])
+            .icon_name("edit-undo-symbolic")
+            .tooltip_text("Reset equalizer")
+            .css_classes(["flat", "circular"])
             .build();
         eq_group.set_header_suffix(Some(&eq_reset));
 
@@ -461,6 +545,7 @@ impl SidebarUi {
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             eq_switch.connect_active_notify(move |r| {
                 if g.get() {
                     return;
@@ -468,7 +553,8 @@ impl SidebarUi {
                 let mut st = fxs.borrow_mut();
                 st.eq_enabled = r.is_active();
                 st.apply_audio(&p);
-                st.save();
+                drop(st);
+                schedule_fx_save(&fxs, &ss);
             });
         }
         eq_group.add(&eq_switch);
@@ -485,6 +571,8 @@ impl SidebarUi {
         let eq_preamp = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, -12.0, 12.0, 0.5);
         eq_preamp.set_width_request(150);
         eq_preamp.set_valign(gtk4::Align::Center);
+        eq_preamp.set_draw_value(true);
+        eq_preamp.set_value_pos(gtk4::PositionType::Right);
         preamp_row.add_suffix(&eq_preamp);
         eq_group.add(&preamp_row);
 
@@ -499,11 +587,14 @@ impl SidebarUi {
             let scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, -12.0, 12.0, 0.5);
             scale.set_width_request(150);
             scale.set_valign(gtk4::Align::Center);
+            scale.set_draw_value(true);
+            scale.set_value_pos(gtk4::PositionType::Right);
             row.add_suffix(&scale);
             eq_group.add(&row);
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             scale.connect_value_changed(move |s| {
                 if g.get() {
                     return;
@@ -513,7 +604,8 @@ impl SidebarUi {
                     *b = s.value() as f32;
                     st.eq_enabled = true;
                     st.apply_audio(&p);
-                    st.save();
+                    drop(st);
+                    schedule_fx_save(&fxs, &ss);
                 }
             });
             eq_bands.push(scale);
@@ -522,6 +614,7 @@ impl SidebarUi {
             let p = player.clone();
             let fxs = fx_state.clone();
             let g = fx_guard.clone();
+            let ss = fx_save_src.clone();
             eq_preamp.connect_value_changed(move |s| {
                 if g.get() {
                     return;
@@ -530,27 +623,44 @@ impl SidebarUi {
                 st.eq_preamp = s.value() as f32;
                 st.eq_enabled = true;
                 st.apply_audio(&p);
-                st.save();
+                drop(st);
+                schedule_fx_save(&fxs, &ss);
             });
         }
         fx_page.add(&eq_group);
 
-        let fx_scroll = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vexpand(true)
-            .child(&fx_page)
-            .build();
         stack
-            .add_titled(&fx_scroll, Some("fx"), "FX")
+            .add_titled(&fx_page, Some("fx"), "FX")
             .set_icon_name(Some("applications-multimedia-symbolic"));
 
-        // Headerbar + ViewSwitcher in sidebar
-        let switcher = adw::ViewSwitcher::builder()
-            .stack(&stack)
-            .policy(adw::ViewSwitcherPolicy::Narrow)
-            .build();
+        // Nagłówek panelu: przełącznik z Calcite
+        const PAGES: [(&str, &str); 4] = [
+            ("queue", "Queue"),
+            ("tracks", "Tracks"),
+            ("chapters", "Chapters"),
+            ("fx", "FX"),
+        ];
+        let switcher = Segmented::new(32, 12.5);
+        switcher.set_items(
+            PAGES
+                .map(|(_, label)| Segment { label: label.into(), tooltip: String::new() })
+                .to_vec(),
+            0,
+        );
+        switcher.set_size_request(272, -1);
+        switcher.set_valign(gtk4::Align::Center);
+        let pages = stack.clone();
+        switcher.connect_picked(move |i| pages.set_visible_child_name(PAGES[i].0));
+        let bar = switcher.clone();
+        stack.connect_visible_child_name_notify(move |s| {
+            let name = s.visible_child_name();
+            if let Some(i) = PAGES.iter().position(|(id, _)| Some(*id) == name.as_deref()) {
+                bar.select(i);
+            }
+        });
         let close_btn = gtk4::Button::builder()
             .icon_name("window-close-symbolic")
+            .tooltip_text("Close panel")
             .css_classes(["flat", "circular"])
             .build();
         let close_cb = on_close.clone();
@@ -571,6 +681,7 @@ impl SidebarUi {
         let ui = Rc::new(Self {
             root,
             stack,
+            queue_stack,
             queue_list,
             shuffle_btn,
             repeat_btn,
@@ -578,7 +689,6 @@ impl SidebarUi {
             sub_list,
             device_list,
             sub_delay_lbl,
-            audio_delay_lbl,
             ab_status_lbl,
             bookmarks_list,
             chapters_list,
@@ -590,6 +700,7 @@ impl SidebarUi {
             eq_preamp,
             eq_bands,
             fx_guard,
+            snapshots: RefCell::new(ListSnapshots::default()),
         });
 
         // Bookmark add button
@@ -690,135 +801,217 @@ impl SidebarUi {
     }
 
     pub fn refresh_lists(&self, p: &Player) {
-        // Queue
-        clear_listbox(&self.queue_list);
-        for (i, (file, cur)) in p.queue().into_iter().enumerate() {
-            let row = adw::ActionRow::builder()
-                .title(&store::display_name(&file))
-                .activatable(true)
-                .build();
-            if cur {
-                let icon = gtk4::Image::from_icon_name("media-playback-start-symbolic");
-                icon.set_css_classes(&["accent"]);
-                row.add_prefix(&icon);
+        let queue = p.queue();
+        let audio = p.tracks("audio");
+        let subs = p.tracks("sub");
+        let cur_dev = p.get("audio-device").unwrap_or_default();
+        let devices = p.audio_devices();
+        let chapters = p.chapters();
+        let chapter_snap: Vec<(String, u64)> = chapters
+            .iter()
+            .map(|(t, s)| (t.clone(), s.to_bits()))
+            .collect();
+
+        let (q_dirty, a_dirty, s_dirty, d_dirty, c_dirty) = {
+            let mut snap = self.snapshots.borrow_mut();
+            let qd = snap.queue != queue;
+            if qd {
+                snap.queue = queue.clone();
             }
-            let rm = gtk4::Button::builder()
-                .icon_name("user-trash-symbolic")
-                .css_classes(["flat", "circular"])
-                .valign(gtk4::Align::Center)
-                .build();
-            let pr = p.clone_arc();
-            let idx = i as i32;
-            rm.connect_clicked(move |_| pr.remove_index(idx));
-            row.add_suffix(&rm);
-            let pp = p.clone_arc();
-            row.connect_activated(move |_| pp.play_index(idx));
-            self.queue_list.append(&row);
+            let ad = snap.audio != audio;
+            if ad {
+                snap.audio = audio.clone();
+            }
+            let sd = snap.subs != subs;
+            if sd {
+                snap.subs = subs.clone();
+            }
+            let dev_pair = (cur_dev.clone(), devices.clone());
+            let dd = snap.devices != dev_pair;
+            if dd {
+                snap.devices = dev_pair;
+            }
+            let cd = snap.chapters != chapter_snap;
+            if cd {
+                snap.chapters = chapter_snap;
+            }
+            (qd, ad, sd, dd, cd)
+        };
+
+        // Queue
+        if q_dirty {
+            clear_listbox(&self.queue_list);
+            let q_len = queue.len();
+            self.queue_stack
+                .set_visible_child_name(if q_len == 0 { "empty" } else { "list" });
+            for (i, (file, cur)) in queue.into_iter().enumerate() {
+                let row = adw::ActionRow::builder()
+                    .title(&store::display_name(&file))
+                    .tooltip_text(&file)
+                    .activatable(true)
+                    .build();
+                row.set_title_lines(1);
+                if cur {
+                    let icon = gtk4::Image::from_icon_name("media-playback-start-symbolic");
+                    icon.set_css_classes(&["accent"]);
+                    row.add_prefix(&icon);
+                }
+                let idx = i as i32;
+                let ctrl = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                ctrl.set_valign(gtk4::Align::Center);
+                let up = gtk4::Button::builder()
+                    .icon_name("go-up-symbolic")
+                    .tooltip_text("Move up")
+                    .css_classes(["flat", "circular"])
+                    .sensitive(i > 0)
+                    .build();
+                let pu = p.clone_arc();
+                up.connect_clicked(move |_| pu.move_index(idx, -1));
+                let dn = gtk4::Button::builder()
+                    .icon_name("go-down-symbolic")
+                    .tooltip_text("Move down")
+                    .css_classes(["flat", "circular"])
+                    .sensitive(i + 1 < q_len)
+                    .build();
+                let pd = p.clone_arc();
+                dn.connect_clicked(move |_| pd.move_index(idx, 1));
+                let rm = gtk4::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text("Remove from queue")
+                    .css_classes(["flat", "circular"])
+                    .build();
+                let pr = p.clone_arc();
+                rm.connect_clicked(move |_| pr.remove_index(idx));
+                ctrl.append(&up);
+                ctrl.append(&dn);
+                ctrl.append(&rm);
+                row.add_suffix(&ctrl);
+                let pp = p.clone_arc();
+                row.connect_activated(move |_| pp.play_index(idx));
+                self.queue_list.append(&row);
+            }
         }
 
         // Audio tracks
-        clear_listbox(&self.audio_list);
-        for (id, label, sel) in p.tracks("audio") {
-            let row = adw::ActionRow::builder()
-                .title(&label)
-                .activatable(true)
-                .build();
-            if sel {
-                row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+        if a_dirty {
+            clear_listbox(&self.audio_list);
+            for (id, label, sel) in audio {
+                let row = adw::ActionRow::builder()
+                    .title(&label)
+                    .activatable(true)
+                    .build();
+                let icon = gtk4::Image::from_icon_name("audio-x-generic-symbolic");
+                icon.set_css_classes(&["dim-label"]);
+                row.add_prefix(&icon);
+                if sel {
+                    row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+                }
+                let pa = p.clone_arc();
+                row.connect_activated(move |_| pa.set_i64("aid", id));
+                self.audio_list.append(&row);
             }
-            let pa = p.clone_arc();
-            row.connect_activated(move |_| pa.set_i64("aid", id));
-            self.audio_list.append(&row);
         }
 
         // Subtitles
-        clear_listbox(&self.sub_list);
-        let subs = p.tracks("sub");
-        let any_sub_selected = subs.iter().any(|(_, _, s)| *s);
-        let off_row = adw::ActionRow::builder()
-            .title("Off")
-            .activatable(true)
-            .build();
-        if !any_sub_selected {
-            off_row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
-        }
-        let ps_off = p.clone_arc();
-        off_row.connect_activated(move |_| ps_off.set("sid", "no"));
-        self.sub_list.append(&off_row);
-
-        for (id, label, sel) in subs {
-            let row = adw::ActionRow::builder()
-                .title(&label)
+        if s_dirty {
+            clear_listbox(&self.sub_list);
+            let any_sub_selected = subs.iter().any(|(_, _, s)| *s);
+            let off_row = adw::ActionRow::builder()
+                .title("Off")
                 .activatable(true)
                 .build();
-            if sel {
-                row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+            let off_icon = gtk4::Image::from_icon_name("media-view-subtitles-symbolic");
+            off_icon.set_css_classes(&["dim-label"]);
+            off_row.add_prefix(&off_icon);
+            if !any_sub_selected {
+                off_row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
             }
-            let ps = p.clone_arc();
-            row.connect_activated(move |_| ps.set_i64("sid", id));
-            self.sub_list.append(&row);
+            let ps_off = p.clone_arc();
+            off_row.connect_activated(move |_| ps_off.set("sid", "no"));
+            self.sub_list.append(&off_row);
+
+            for (id, label, sel) in subs {
+                let row = adw::ActionRow::builder()
+                    .title(&label)
+                    .activatable(true)
+                    .build();
+                let icon = gtk4::Image::from_icon_name("media-view-subtitles-symbolic");
+                icon.set_css_classes(&["dim-label"]);
+                row.add_prefix(&icon);
+                if sel {
+                    row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+                }
+                let ps = p.clone_arc();
+                row.connect_activated(move |_| ps.set_i64("sid", id));
+                self.sub_list.append(&row);
+            }
         }
 
         // Audio devices
-        clear_listbox(&self.device_list);
-        let cur_dev = p.get("audio-device").unwrap_or_default();
-        for (name, desc) in p.audio_devices() {
-            let row = adw::ActionRow::builder()
-                .title(&desc)
-                .activatable(true)
-                .build();
-            if name == cur_dev {
-                row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+        if d_dirty {
+            clear_listbox(&self.device_list);
+            for (name, desc) in devices {
+                let row = adw::ActionRow::builder()
+                    .title(&desc)
+                    .tooltip_text(&desc)
+                    .activatable(true)
+                    .build();
+                row.set_title_lines(1);
+                let icon = gtk4::Image::from_icon_name("audio-speakers-symbolic");
+                icon.set_css_classes(&["dim-label"]);
+                row.add_prefix(&icon);
+                if name == cur_dev {
+                    row.add_suffix(&gtk4::Image::from_icon_name("object-select-symbolic"));
+                }
+                let pd = p.clone_arc();
+                row.connect_activated(move |_| pd.set("audio-device", &name));
+                self.device_list.append(&row);
             }
-            let pd = p.clone_arc();
-            row.connect_activated(move |_| pd.set("audio-device", &name));
-            self.device_list.append(&row);
         }
 
         // Chapters
-        clear_listbox(&self.chapters_list);
-        for (title, t) in p.chapters() {
-            let row = adw::ActionRow::builder()
-                .title(&title)
-                .subtitle(&store::format_time(t))
-                .activatable(true)
-                .build();
-            let pc = p.clone_arc();
-            row.connect_activated(move |_| pc.seek_abs(t));
-            self.chapters_list.append(&row);
+        if c_dirty {
+            clear_listbox(&self.chapters_list);
+            if chapters.is_empty() {
+                self.chapters_list.append(&empty_row(
+                    "No chapters",
+                    "This file has no chapter markers",
+                ));
+            }
+            for (title, t) in chapters {
+                let row = adw::ActionRow::builder()
+                    .title(&title)
+                    .subtitle(&store::format_time(t))
+                    .activatable(true)
+                    .build();
+                let icon = gtk4::Image::from_icon_name("mark-location-symbolic");
+                icon.set_css_classes(&["dim-label"]);
+                row.add_prefix(&icon);
+                let pc = p.clone_arc();
+                row.connect_activated(move |_| pc.seek_abs(t));
+                self.chapters_list.append(&row);
+            }
         }
 
         self.refresh_bookmarks(p);
     }
 
     pub fn refresh_bookmarks(&self, p: &Player) {
-        clear_listbox(&self.bookmarks_list);
         let path = p.get("path").unwrap_or_default();
-        for (idx, bm) in bookmarks::list_for(&path).into_iter().enumerate() {
-            let row = adw::ActionRow::builder()
-                .title(&bm.label)
-                .subtitle(&store::format_time(bm.time))
-                .activatable(true)
-                .build();
-            let rm = gtk4::Button::builder()
-                .icon_name("user-trash-symbolic")
-                .css_classes(["flat", "circular"])
-                .valign(gtk4::Align::Center)
-                .build();
-            let path_c = path.clone();
-            let b_list = self.bookmarks_list.clone();
-            let row_w = row.downgrade();
-            rm.connect_clicked(move |_| {
-                bookmarks::remove(&path_c, idx);
-                if let Some(r) = row_w.upgrade() {
-                    b_list.remove(&r);
-                }
-            });
-            row.add_suffix(&rm);
-            let pj = p.clone_arc();
-            row.connect_activated(move |_| pj.seek_abs(bm.time));
-            self.bookmarks_list.append(&row);
+        let entries = bookmarks::list_for(&path);
+        let bm_snap: Vec<(String, u64)> = entries
+            .iter()
+            .map(|b| (b.label.clone(), b.time.to_bits()))
+            .collect();
+        {
+            let mut snap = self.snapshots.borrow_mut();
+            if snap.bookmarks_key == path && snap.bookmarks == bm_snap {
+                return;
+            }
+            snap.bookmarks_key = path.clone();
+            snap.bookmarks = bm_snap;
         }
+        rebuild_bookmarks_list(&self.bookmarks_list, p, &path);
     }
 
     pub fn sync_loop_shuffle(&self, p: &Player) {
@@ -835,8 +1028,64 @@ impl SidebarUi {
     }
 }
 
+fn empty_row(title: &str, subtitle: &str) -> adw::ActionRow {
+    adw::ActionRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .sensitive(false)
+        .build()
+}
+
+fn icon_text_button(icon: &str, text: &str) -> gtk4::Button {
+    let button = gtk4::Button::new();
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    content.append(&gtk4::Image::from_icon_name(icon));
+    content.append(&gtk4::Label::new(Some(text)));
+    button.set_child(Some(&content));
+    button
+}
+
 fn clear_listbox(lb: &gtk4::ListBox) {
     while let Some(child) = lb.first_child() {
         lb.remove(&child);
+    }
+}
+
+fn rebuild_bookmarks_list(list: &gtk4::ListBox, p: &Player, path: &str) {
+    clear_listbox(list);
+    let entries = bookmarks::list_for(path);
+    if entries.is_empty() {
+        list.append(&empty_row(
+            "No bookmarks",
+            "Use Add to save the current position",
+        ));
+        return;
+    }
+    for (idx, bm) in entries.into_iter().enumerate() {
+        let row = adw::ActionRow::builder()
+            .title(&bm.label)
+            .subtitle(&store::format_time(bm.time))
+            .activatable(true)
+            .build();
+        let icon = gtk4::Image::from_icon_name("bookmark-new-symbolic");
+        icon.set_css_classes(&["dim-label"]);
+        row.add_prefix(&icon);
+        let rm = gtk4::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Delete bookmark")
+            .css_classes(["flat", "circular"])
+            .valign(gtk4::Align::Center)
+            .build();
+        let path_c = path.to_string();
+        let list_c = list.clone();
+        let pr = p.clone_arc();
+        rm.connect_clicked(move |_| {
+            bookmarks::remove(&path_c, idx);
+            rebuild_bookmarks_list(&list_c, &pr, &path_c);
+        });
+        row.add_suffix(&rm);
+        let pj = p.clone_arc();
+        row.connect_activated(move |_| pj.seek_abs(bm.time));
+        list.append(&row);
     }
 }

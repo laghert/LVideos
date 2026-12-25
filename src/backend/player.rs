@@ -3,8 +3,8 @@
 use libmpv2::events::{Event, EventContext, PropertyData};
 use libmpv2::{Format, Mpv};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 pub const SHUFFLE_PROP: &str = "user-data/lvideos/shuffle";
 
@@ -34,6 +34,7 @@ pub static AUTOPLAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 #[derive(Clone)]
 pub struct Player {
     pub mpv: Arc<Mpv>,
+    ev_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Player {
@@ -46,15 +47,18 @@ impl Player {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("vo", "libmpv")?;
             init.set_property("hwdec", "auto-safe")?;
-            init.set_property("profile", "high-quality")?;
-            init.set_property("tone-mapping", "spline")?;
-            init.set_property("video-sync", "display-resample")?;
-            init.set_property("demuxer-max-bytes", "48MiB")?;
-            init.set_property("demuxer-max-back-bytes", "16MiB")?;
+            init.set_property("scale", "spline36")?;
+            init.set_property("dscale", "mitchell")?;
+            init.set_property("cscale", "bilinear")?;
+            init.set_property("tone-mapping", "bt.2446a")?;
+            init.set_property("demuxer-max-bytes", "32MiB")?;
+            init.set_property("demuxer-max-back-bytes", "12MiB")?;
             init.set_property("audio-fallback-to-null", "yes")?;
             init.set_property("keep-open", "yes")?;
             init.set_property("idle", "yes")?;
             init.set_property("input-default-bindings", "no")?;
+            init.set_property("osc", "no")?;
+            init.set_property("ytdl", "no")?;
             init.set_property("volume-max", 150i64)?;
             init.set_property("sub-auto", "fuzzy")?;
             for o in [
@@ -119,7 +123,7 @@ impl Player {
         }
 
         let keep_alive = mpv.clone();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("mpv-events".into())
             .spawn(move || {
                 let _mpv = keep_alive;
@@ -181,38 +185,22 @@ impl Player {
             })
             .expect("spawn mpv event thread");
 
-        Ok((Self { mpv }, rx))
+        Ok((
+            Self {
+                mpv,
+                ev_thread: Arc::new(Mutex::new(Some(handle))),
+            },
+            rx,
+        ))
     }
 
-    pub fn shutdown(&self, max: std::time::Duration) {
+    pub fn shutdown(&self) {
         let _ = self.mpv.command("quit", &[]);
-        let t0 = std::time::Instant::now();
-        #[cfg(target_os = "linux")]
-        {
-            while t0.elapsed() < max && !children().is_empty() {
-                thread::sleep(std::time::Duration::from_millis(50));
-            }
-            for (sig, wait) in [(libc::SIGTERM, 1000), (libc::SIGKILL, 250)] {
-                let left = descendants();
-                if left.is_empty() {
-                    break;
-                }
-                for p in left {
-                    unsafe { libc::kill(p, sig) };
-                }
-                let t1 = std::time::Instant::now();
-                while t1.elapsed() < std::time::Duration::from_millis(wait)
-                    && !children().is_empty()
-                {
-                    thread::sleep(std::time::Duration::from_millis(50));
-                }
+        if let Some(handle) = self.ev_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        thread::sleep(
-            max.min(std::time::Duration::from_millis(300))
-                .saturating_sub(t0.elapsed()),
-        );
     }
 
     pub fn save_position(&self) {
@@ -227,6 +215,10 @@ impl Player {
         self.save_position();
         let (mpv, path) = (self.mpv.clone(), path.to_string());
         crate::backend::render::when_ready(move || {
+            let is_url = path.starts_with("http://")
+                || path.starts_with("https://")
+                || path.starts_with("ytdl://");
+            let _ = mpv.set_property("ytdl", if is_url { "yes" } else { "no" });
             if let Err(e) = mpv.command("loadfile", &[&quote(&path)]) {
                 eprintln!("lvideos: open {path}: {e:?}");
             }
@@ -238,7 +230,7 @@ impl Player {
     pub fn enqueue(&self, path: &str) {
         let (mpv, path) = (self.mpv.clone(), path.to_string());
         crate::backend::render::when_ready(move || {
-            if let Err(e) = mpv.command("loadfile", &[&quote(&path), "append-play"]) {
+            if let Err(e) = mpv.command("loadfile", &[&quote(&path), "append"]) {
                 eprintln!("lvideos: enqueue {path}: {e:?}");
             }
         });

@@ -15,13 +15,68 @@ use gtk4::{gdk, gio};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::process::Child;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const HIDE_DELAY_MS: u64 = 2_500;
+const HIDE_DELAY_MS: u64 = 1_500;
 const SEEK_THROTTLE_MS: u128 = 80;
+const SEEK_HOLD: Duration = Duration::from_millis(300);
+const RECENT_SAVE_INTERVAL_SECS: u64 = 10;
+const THUMB_BUCKET_SECS: u64 = 2;
+const THUMB_CACHE_MAX: usize = 64;
+const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+struct ThumbCache {
+    dir: PathBuf,
+    map: HashMap<(String, u64), PathBuf>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl ThumbCache {
+    fn new() -> Self {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("lvideos-thumbs-{}", std::process::id()));
+        Self {
+            dir,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &(String, u64)) -> Option<PathBuf> {
+        let p = self.map.get(key)?;
+        p.exists().then(|| p.clone())
+    }
+
+    fn insert(&mut self, key: (String, u64), path: PathBuf) {
+        if self.map.contains_key(&key) {
+            return;
+        }
+        while self.order.len() >= THUMB_CACHE_MAX {
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some(old_path) = self.map.remove(&old_key) {
+                    let _ = std::fs::remove_file(old_path);
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, path);
+    }
+
+    fn cleanup(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 #[derive(Clone)]
 pub struct PlayerWin(Rc<Inner>);
@@ -42,6 +97,7 @@ struct Inner {
     ab_chip: gtk4::Label,
     seek_adj: gtk4::Adjustment,
     seek: gtk4::Scale,
+    seek_markers: gtk4::DrawingArea,
     pos_label: gtk4::Label,
     dur_label: gtk4::Label,
     play_btn: gtk4::Button,
@@ -49,15 +105,20 @@ struct Inner {
     next_btn: gtk4::Button,
     vol_btn: gtk4::MenuButton,
     vol_adj: gtk4::Adjustment,
-    mute_btn: gtk4::CheckButton,
+    vol_label: gtk4::Label,
+    mute_btn: gtk4::ToggleButton,
     speed_label: gtk4::Label,
+    speed_checks: Rc<RefCell<Vec<(f64, gtk4::Image)>>>,
     fs_btn: gtk4::Button,
-    recent_group: adw::PreferencesGroup,
+    recent_group: gtk4::Box,
+    recent_flow: gtk4::FlowBox,
     sidebar: Rc<SidebarUi>,
 
     player: Rc<Player>,
     fx_state: Rc<RefCell<fx::FxState>>,
     mpris: Rc<Mpris>,
+    rx: RefCell<Receiver<PlayerEvent>>,
+    mpris_rx: RefCell<Receiver<mpris::Cmd>>,
 
     // Mutable UI state
     duration: Cell<f64>,
@@ -65,13 +126,20 @@ struct Inner {
     playing: Cell<bool>,
     has_media: Cell<bool>,
     remaining_mode: Cell<bool>,
-    seeking: Cell<bool>,
+    /// Kiedy użytkownik ostatnio ruszył suwak.
+    user_seek: Cell<Option<Instant>>,
     vol_guard: Cell<bool>,
-    fullscreen: Cell<bool>,
+    current_path: RefCell<String>,
+    current_speed: Cell<f64>,
+    chapter_times: Rc<RefCell<Vec<f64>>>,
+    ab_points: Rc<Cell<(Option<f64>, Option<f64>)>>,
+    inhibit_cookie: Cell<u32>,
+    last_recent_save: Cell<Instant>,
     last_seek: Cell<Instant>,
     hide_source: RefCell<Option<glib::SourceId>>,
-    osd_source: RefCell<Option<glib::SourceId>>,
-    recent_rows: RefCell<Vec<adw::ActionRow>>,
+    osd_source: Rc<RefCell<Option<glib::SourceId>>>,
+    thumb_child: Arc<Mutex<Option<Child>>>,
+    thumb_cache: Rc<RefCell<ThumbCache>>,
 }
 
 impl PlayerWin {
@@ -83,67 +151,111 @@ impl PlayerWin {
         mpris_rx: Receiver<mpris::Cmd>,
     ) -> Self {
         let fx_state = Rc::new(RefCell::new(fx::FxState::load()));
-        fx_state.borrow().apply_all(&player);
 
-        // --- Welcome Page (adw::StatusPage + Recent Videos) ---
+        // --- Shared main menu -------------------------------------------------
+        let media_menu = gio::Menu::new();
+        media_menu.append(Some("Open File…"), Some("win.open"));
+        media_menu.append(Some("Open Folder…"), Some("win.open-folder"));
+        media_menu.append(Some("Open URL…"), Some("win.open-url"));
+        let help_menu = gio::Menu::new();
+        help_menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+        help_menu.append(Some("About LVideos"), Some("win.about"));
+        let menu = gio::Menu::new();
+        menu.append_section(Some("Media"), &media_menu);
+        menu.append_section(Some("Help"), &help_menu);
+
+        // --- Welcome Page -----------------------------------------------------
         let welcome_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vexpand(true)
             .build();
-        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 20);
-        welcome_box.set_margin_bottom(36);
+
+        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+        welcome_box.set_margin_top(32);
+        welcome_box.set_margin_bottom(40);
         welcome_box.set_valign(gtk4::Align::Center);
 
-        let status = adw::StatusPage::builder()
-            .icon_name("dev.crystalde.LVideos")
-            .title("LVideos")
-            .description("Drop a video file here or choose a source")
-            .build();
+        let hero = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        hero.set_halign(gtk4::Align::Center);
+        hero.set_valign(gtk4::Align::Center);
 
-        let action_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let hero_icon = gtk4::Image::from_icon_name(crate::APP_ID);
+        hero_icon.set_pixel_size(72);
+        hero_icon.set_css_classes(&["lvideos-hero-icon"]);
+        hero.append(&hero_icon);
+
+        let hero_title = gtk4::Label::new(Some("LVideos"));
+        hero_title.set_css_classes(&["lvideos-hero-title"]);
+        hero.append(&hero_title);
+
+        let hero_subtitle = gtk4::Label::new(Some(
+            "A calm, native cinema for your local media and network streams.",
+        ));
+        hero_subtitle.set_css_classes(&["lvideos-hero-subtitle", "dim-label"]);
+        hero_subtitle.set_wrap(true);
+        hero_subtitle.set_justify(gtk4::Justification::Center);
+        hero_subtitle.set_max_width_chars(54);
+        hero.append(&hero_subtitle);
+
+        let action_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         action_box.set_halign(gtk4::Align::Center);
-        let open_file_btn = gtk4::Button::builder()
-            .label("Open File…")
-            .css_classes(["suggested-action", "pill"])
-            .build();
-        let open_folder_btn = gtk4::Button::builder()
-            .label("Open Folder…")
-            .css_classes(["pill"])
-            .build();
-        let open_url_btn = gtk4::Button::builder()
-            .label("Open URL…")
-            .css_classes(["pill"])
-            .build();
+        action_box.set_margin_top(8);
+        action_box.set_css_classes(&["lvideos-open-row"]);
+        let open_file_btn = icon_text_button("document-open-symbolic", "Open File…");
+        open_file_btn.set_tooltip_text(Some("Open a video file (Ctrl+O)"));
+        open_file_btn.add_css_class("suggested-action");
+        open_file_btn.add_css_class("pill");
+        let open_folder_btn = icon_text_button("folder-open-symbolic", "Open Folder…");
+        open_folder_btn.set_tooltip_text(Some("Add every video from a folder"));
+        open_folder_btn.add_css_class("pill");
+        let open_url_btn = icon_text_button("network-server-symbolic", "Open URL…");
+        open_url_btn.set_tooltip_text(Some("Play a network stream (Ctrl+L)"));
+        open_url_btn.add_css_class("pill");
         action_box.append(&open_file_btn);
         action_box.append(&open_folder_btn);
         action_box.append(&open_url_btn);
-        status.set_child(Some(&action_box));
-        welcome_box.append(&status);
+        hero.append(&action_box);
 
-        let recent_group = adw::PreferencesGroup::builder()
-            .title("Continue Watching")
+        let hint = gtk4::Label::new(Some("Drop a video anywhere to play it"));
+        hint.set_css_classes(&["caption", "dim-label"]);
+        hint.set_margin_top(2);
+        hero.append(&hint);
+
+        welcome_box.append(&hero);
+
+        let recent_flow = gtk4::FlowBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .homogeneous(true)
+            .min_children_per_line(2)
+            .max_children_per_line(3)
+            .column_spacing(12)
+            .row_spacing(12)
             .build();
+        let recent_group = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        let recent_title = gtk4::Label::builder()
+            .label("Continue Watching")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        recent_group.append(&recent_title);
+        recent_group.append(&recent_flow);
+        recent_group.set_visible(false);
         let recent_clamp = adw::Clamp::builder()
-            .maximum_size(580)
-            .margin_start(18)
-            .margin_end(18)
+            .maximum_size(820)
+            .margin_start(24)
+            .margin_end(24)
             .child(&recent_group)
             .build();
         welcome_box.append(&recent_clamp);
         welcome_scroll.set_child(Some(&welcome_box));
 
-        let welcome_header = adw::HeaderBar::builder()
-            .css_classes(["flat"])
-            .build();
+        let welcome_header = adw::HeaderBar::builder().css_classes(["flat"]).build();
+        welcome_header.set_title_widget(Some(&adw::WindowTitle::new("LVideos", "Video Player")));
         let welcome_menu_btn = gtk4::MenuButton::builder()
             .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
             .css_classes(["flat", "circular"])
             .build();
-        let menu = gio::Menu::new();
-        menu.append(Some("Open File…"), Some("win.open"));
-        menu.append(Some("Open Folder…"), Some("win.open-folder"));
-        menu.append(Some("Open URL…"), Some("win.open-url"));
-        menu.append(Some("About LVideos"), Some("win.about"));
         welcome_menu_btn.set_menu_model(Some(&menu));
         welcome_header.pack_end(&welcome_menu_btn);
 
@@ -151,13 +263,12 @@ impl PlayerWin {
         welcome_toolbar.add_top_bar(&welcome_header);
         welcome_toolbar.set_content(Some(&welcome_scroll));
 
-        // --- Cinema Video Page ---
+        // --- Cinema Video Page ------------------------------------------------
         let glarea = gtk4::GLArea::new();
         glarea.set_hexpand(true);
         glarea.set_vexpand(true);
         glarea.set_css_classes(&["lvideos-video-bg"]);
 
-        // Top HUD bar
         let title_widget = adw::WindowTitle::new("LVideos", "");
         let badge_label = gtk4::Label::new(None);
         badge_label.set_css_classes(&["lvideos-badge"]);
@@ -176,11 +287,12 @@ impl PlayerWin {
             .build();
         let top_menu_btn = gtk4::MenuButton::builder()
             .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
             .css_classes(["flat", "circular"])
             .build();
         top_menu_btn.set_menu_model(Some(&menu));
 
-        let top_header = adw::HeaderBar::new();
+        let top_header = adw::HeaderBar::builder().css_classes(["flat"]).build();
         top_header.set_title_widget(Some(&title_widget));
         top_header.pack_start(&top_open_btn);
         top_header.pack_end(&top_menu_btn);
@@ -201,7 +313,7 @@ impl PlayerWin {
 
         // Center OSD feedback + buffering
         let osd_label = gtk4::Label::new(None);
-        osd_label.set_css_classes(&["lvideos-osd"]);
+        osd_label.set_css_classes(&["osd", "lvideos-osd-pill"]);
         let osd_revealer = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::Crossfade)
             .transition_duration(150)
@@ -213,7 +325,7 @@ impl PlayerWin {
             .build();
 
         let buffering_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        buffering_box.set_css_classes(&["lvideos-osd"]);
+        buffering_box.set_css_classes(&["osd", "lvideos-osd-pill"]);
         buffering_box.set_halign(gtk4::Align::Center);
         buffering_box.set_valign(gtk4::Align::Center);
         buffering_box.set_margin_bottom(96);
@@ -227,20 +339,35 @@ impl PlayerWin {
         let seek = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&seek_adj));
         seek.set_hexpand(true);
         seek.set_draw_value(false);
+        seek.set_css_classes(&["lvideos-seek"]);
+
+        let seek_markers = gtk4::DrawingArea::new();
+        seek_markers.set_hexpand(true);
+        seek_markers.set_vexpand(true);
+        seek_markers.set_can_target(false);
+
+        let seek_overlay = gtk4::Overlay::new();
+        seek_overlay.set_hexpand(true);
+        seek_overlay.set_child(Some(&seek));
+        seek_overlay.add_overlay(&seek_markers);
 
         let pos_label = gtk4::Label::new(Some("0:00"));
-        pos_label.set_css_classes(&["lvideos-time"]);
+        pos_label.set_css_classes(&["lvideos-hud-time"]);
+        pos_label.set_width_chars(5);
+        pos_label.set_xalign(0.0);
         let dur_label = gtk4::Label::new(Some("0:00"));
-        dur_label.set_css_classes(&["lvideos-time"]);
+        dur_label.set_css_classes(&["lvideos-hud-time"]);
+        dur_label.set_width_chars(5);
+        dur_label.set_xalign(1.0);
         let dur_btn = gtk4::Button::builder()
             .child(&dur_label)
-            .css_classes(["flat"])
+            .css_classes(["flat", "lvideos-duration"])
             .tooltip_text("Click to toggle remaining time")
             .build();
 
-        let seek_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let seek_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
         seek_row.append(&pos_label);
-        seek_row.append(&seek);
+        seek_row.append(&seek_overlay);
         seek_row.append(&dur_btn);
 
         let ab_chip = gtk4::Label::new(None);
@@ -250,71 +377,118 @@ impl PlayerWin {
 
         let prev_btn = gtk4::Button::builder()
             .icon_name("media-skip-backward-symbolic")
+            .tooltip_text("Previous in queue")
             .css_classes(["flat", "circular"])
             .sensitive(false)
             .build();
         let back10_btn = gtk4::Button::builder()
             .icon_name("media-seek-backward-symbolic")
-            .tooltip_text("−10 s")
+            .tooltip_text("Back 10 seconds (J)")
             .css_classes(["flat", "circular"])
             .build();
         let play_btn = gtk4::Button::builder()
             .icon_name("media-playback-start-symbolic")
-            .css_classes(["suggested-action", "circular"])
+            .tooltip_text("Play / Pause (Space)")
+            .css_classes(["circular", "lvideos-play"])
             .build();
         let fwd10_btn = gtk4::Button::builder()
             .icon_name("media-seek-forward-symbolic")
-            .tooltip_text("+10 s")
+            .tooltip_text("Forward 10 seconds (L)")
             .css_classes(["flat", "circular"])
             .build();
         let next_btn = gtk4::Button::builder()
             .icon_name("media-skip-forward-symbolic")
+            .tooltip_text("Next in queue")
             .css_classes(["flat", "circular"])
             .sensitive(false)
             .build();
 
         let vol_adj = gtk4::Adjustment::new(100.0, 0.0, 150.0, 2.0, 10.0, 0.0);
-        let vol_scale = gtk4::Scale::new(gtk4::Orientation::Vertical, Some(&vol_adj));
-        vol_scale.set_inverted(true);
-        vol_scale.set_height_request(130);
+        let vol_scale = gtk4::Scale::new(gtk4::Orientation::Horizontal, Some(&vol_adj));
+        vol_scale.set_hexpand(true);
+        vol_scale.set_width_request(180);
         vol_scale.set_draw_value(false);
-        let mute_btn = gtk4::CheckButton::with_label("Mute");
-        let vol_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        vol_pop_box.set_margin_top(6);
-        vol_pop_box.set_margin_bottom(6);
-        vol_pop_box.set_margin_start(6);
-        vol_pop_box.set_margin_end(6);
-        vol_pop_box.append(&vol_scale);
+        let vol_label = gtk4::Label::new(Some("100%"));
+        vol_label.set_css_classes(&["lvideos-num"]);
+        vol_label.set_width_chars(5);
+        vol_label.set_xalign(1.0);
+        let mute_btn = gtk4::ToggleButton::builder()
+            .tooltip_text("Mute audio")
+            .build();
+        let mute_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        mute_content.append(&gtk4::Image::from_icon_name("audio-volume-muted-symbolic"));
+        mute_content.append(&gtk4::Label::new(Some("Mute")));
+        mute_btn.set_child(Some(&mute_content));
+
+        let vol_pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        vol_pop_box.set_margin_top(12);
+        vol_pop_box.set_margin_bottom(12);
+        vol_pop_box.set_margin_start(12);
+        vol_pop_box.set_margin_end(12);
+        let vol_title = gtk4::Label::new(Some("Volume"));
+        vol_title.set_css_classes(&["caption", "dim-label"]);
+        vol_title.set_halign(gtk4::Align::Start);
+        vol_pop_box.append(&vol_title);
+        let vol_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        vol_row.append(&vol_scale);
+        vol_row.append(&vol_label);
+        vol_pop_box.append(&vol_row);
         vol_pop_box.append(&mute_btn);
         let vol_pop = gtk4::Popover::builder().child(&vol_pop_box).build();
         let vol_btn = gtk4::MenuButton::builder()
             .icon_name("audio-volume-high-symbolic")
+            .tooltip_text("Volume")
             .popover(&vol_pop)
             .css_classes(["flat", "circular"])
             .build();
+        vol_pop.set_position(gtk4::PositionType::Top);
+        vol_pop.set_offset(0, -8);
 
-        let speed_label = gtk4::Label::new(Some("1.0×"));
-        speed_label.set_css_classes(&["lvideos-time"]);
+        let speed_label = gtk4::Label::new(Some("1.00×"));
+        speed_label.set_css_classes(&["lvideos-hud-time"]);
+        speed_label.set_width_chars(5);
+        let speed_checks: Rc<RefCell<Vec<(f64, gtk4::Image)>>> = Rc::new(RefCell::new(Vec::new()));
         let speed_list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .build();
-        for s in [0.25f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0] {
+        for speed in SPEEDS {
             let row = gtk4::ListBoxRow::new();
-            let lbl = gtk4::Label::new(Some(&format!("{s:.2}×")));
-            lbl.set_margin_top(6);
-            lbl.set_margin_bottom(6);
-            lbl.set_margin_start(18);
-            lbl.set_margin_end(18);
-            row.set_child(Some(&lbl));
+            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            content.set_margin_top(6);
+            content.set_margin_bottom(6);
+            content.set_margin_start(12);
+            content.set_margin_end(16);
+            let check = gtk4::Image::from_icon_name("object-select-symbolic");
+            check.set_visible((speed - 1.0).abs() < 0.001);
+            content.append(&check);
+            content.append(&gtk4::Label::new(Some(&speed_text(speed))));
+            row.set_child(Some(&content));
             speed_list.append(&row);
+            speed_checks.borrow_mut().push((speed, check));
         }
         let speed_pop = gtk4::Popover::builder().child(&speed_list).build();
+        speed_list.connect_row_activated({
+            let p = player.clone();
+            let label = speed_label.clone();
+            let checks = speed_checks.clone();
+            let pop = speed_pop.clone();
+            move |_, row| {
+                if let Some(&speed) = SPEEDS.get(row.index() as usize) {
+                    p.set_speed(speed);
+                    label.set_text(&speed_text(speed));
+                    sync_speed_checks(&checks.borrow(), speed);
+                    pop.popdown();
+                }
+            }
+        });
         let speed_btn = gtk4::MenuButton::builder()
             .child(&speed_label)
             .popover(&speed_pop)
-            .css_classes(["flat"])
             .tooltip_text("Playback speed")
+            .css_classes(["flat"])
             .build();
+        speed_pop.set_position(gtk4::PositionType::Top);
+        speed_pop.set_offset(0, -8);
 
         let tracks_quick_btn = gtk4::Button::builder()
             .icon_name("media-view-subtitles-symbolic")
@@ -322,7 +496,7 @@ impl PlayerWin {
             .css_classes(["flat", "circular"])
             .build();
         let fx_quick_btn = gtk4::Button::builder()
-            .icon_name("applications-multimedia-symbolic")
+            .icon_name("preferences-system-symbolic")
             .tooltip_text("Video & Audio FX (X)")
             .css_classes(["flat", "circular"])
             .build();
@@ -334,9 +508,11 @@ impl PlayerWin {
 
         let left_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         left_row.set_hexpand(true);
+        left_row.set_valign(gtk4::Align::Center);
         left_row.append(&ab_chip);
 
-        let center_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let center_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        center_row.set_halign(gtk4::Align::Center);
         center_row.append(&prev_btn);
         center_row.append(&back10_btn);
         center_row.append(&play_btn);
@@ -344,26 +520,31 @@ impl PlayerWin {
         center_row.append(&next_btn);
 
         let right_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        right_row.set_hexpand(true);
         right_row.set_halign(gtk4::Align::End);
-        right_row.append(&vol_btn);
+        right_row.set_valign(gtk4::Align::Center);
         right_row.append(&speed_btn);
         right_row.append(&tracks_quick_btn);
         right_row.append(&fx_quick_btn);
         right_row.append(&fs_btn);
 
-        let mid_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        mid_row.append(&left_row);
+        // Bez kolejki strzałki poprzedni/następny są tylko szumem.
+        for b in [&prev_btn, &next_btn] {
+            b.bind_property("sensitive", b, "visible").sync_create().build();
+        }
+        let mid_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         mid_row.append(&center_row);
+        mid_row.append(&vol_btn);
+        mid_row.append(&left_row);
         mid_row.append(&right_row);
 
         let controls_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        controls_box.set_css_classes(&["lvideos-controls"]);
+        controls_box.set_css_classes(&["osd", "lvideos-osd-bar"]);
         controls_box.append(&seek_row);
         controls_box.append(&mid_row);
 
+
         let bottom_revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::Crossfade)
+            .transition_type(gtk4::RevealerTransitionType::SlideUp)
             .transition_duration(180)
             .reveal_child(true)
             .valign(gtk4::Align::End)
@@ -371,19 +552,24 @@ impl PlayerWin {
             .build();
 
         let video_overlay = gtk4::Overlay::new();
+        video_overlay.set_vexpand(true);
+        video_overlay.set_hexpand(true);
         video_overlay.set_child(Some(&glarea));
-        video_overlay.add_overlay(&top_revealer);
         video_overlay.add_overlay(&osd_revealer);
         video_overlay.add_overlay(&buffering_box);
+        video_overlay.add_overlay(&top_revealer);
         video_overlay.add_overlay(&bottom_revealer);
+
+        let player_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        player_vbox.append(&video_overlay);
 
         let split = adw::OverlaySplitView::builder()
             .sidebar_position(gtk4::PackType::End)
-            .collapsed(true)
+            .collapsed(false)
             .show_sidebar(false)
-            .max_sidebar_width(380.0)
-            .min_sidebar_width(330.0)
-            .content(&video_overlay)
+            .max_sidebar_width(420.0)
+            .min_sidebar_width(340.0)
+            .content(&player_vbox)
             .build();
 
         let root_stack = gtk4::Stack::builder()
@@ -406,9 +592,9 @@ impl PlayerWin {
         let split_weak = split.downgrade();
         let osd_rev_c = osd_revealer.clone();
         let osd_lbl_c = osd_label.clone();
-        let osd_src: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let osd_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
         let osd_fn: Rc<dyn Fn(&str)> = {
-            let osd_src = osd_src.clone();
+            let osd_src = osd_source.clone();
             Rc::new(move |msg: &str| {
                 osd_lbl_c.set_text(msg);
                 osd_rev_c.set_reveal_child(true);
@@ -427,9 +613,10 @@ impl PlayerWin {
 
         let p_open_cb = player.clone();
         let w_open_cb = win_weak.clone();
+        let stack_open_cb = root_stack.downgrade();
         let on_open_files: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(w) = w_open_cb.upgrade() {
-                pick_files_dialog(&w, &p_open_cb);
+                pick_files_dialog(&w, &p_open_cb, stack_open_cb.clone());
             }
         });
 
@@ -457,6 +644,11 @@ impl PlayerWin {
         );
         split.set_sidebar(Some(&sidebar.root));
 
+        let chapter_times: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
+        let ab_points: Rc<Cell<(Option<f64>, Option<f64>)>> = Rc::new(Cell::new((None, None)));
+        let thumb_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let thumb_cache = Rc::new(RefCell::new(ThumbCache::new()));
+
         let inner = Rc::new(Inner {
             window,
             root_stack,
@@ -473,6 +665,7 @@ impl PlayerWin {
             ab_chip,
             seek_adj,
             seek,
+            seek_markers,
             pos_label,
             dur_label,
             play_btn,
@@ -480,36 +673,61 @@ impl PlayerWin {
             next_btn,
             vol_btn,
             vol_adj,
+            vol_label,
             mute_btn,
             speed_label,
+            speed_checks,
             fs_btn,
             recent_group,
+            recent_flow,
             sidebar,
             player,
             fx_state,
             mpris,
+            rx: RefCell::new(rx),
+            mpris_rx: RefCell::new(mpris_rx),
             duration: Cell::new(0.0),
             pos: Cell::new(0.0),
             playing: Cell::new(false),
             has_media: Cell::new(false),
             remaining_mode: Cell::new(false),
-            seeking: Cell::new(false),
+            user_seek: Cell::new(None),
             vol_guard: Cell::new(false),
-            fullscreen: Cell::new(false),
+            current_path: RefCell::new(String::new()),
+            current_speed: Cell::new(1.0),
+            chapter_times,
+            ab_points,
+            inhibit_cookie: Cell::new(0),
+            last_recent_save: Cell::new(Instant::now()),
             last_seek: Cell::new(Instant::now() - Duration::from_secs(1)),
             hide_source: RefCell::new(None),
-            osd_source: RefCell::new(None),
-            recent_rows: RefCell::new(Vec::new()),
+            osd_source,
+                    thumb_child,
+            thumb_cache,
         });
 
         let this = Self(inner);
+        this.wire_seek_markers();
+        this.wire_fullscreen_notify();
         this.wire_glarea();
-        this.wire_controls(&open_file_btn, &open_folder_btn, &open_url_btn, &top_open_btn, &sidebar_toggle_btn, &dur_btn, &back10_btn, &fwd10_btn, &vol_scale, &speed_list, &tracks_quick_btn, &fx_quick_btn);
+        this.wire_controls(
+            &open_file_btn,
+            &open_folder_btn,
+            &open_url_btn,
+            &top_open_btn,
+            &sidebar_toggle_btn,
+            &dur_btn,
+            &back10_btn,
+            &fwd10_btn,
+            &vol_scale,
+            &tracks_quick_btn,
+            &fx_quick_btn,
+        );
         this.wire_actions();
         this.wire_gestures_and_keys();
         this.wire_drop();
         this.refresh_recent();
-        this.start_event_pump(rx, mpris_rx);
+        this.drain_events();
         this
     }
 
@@ -517,20 +735,125 @@ impl PlayerWin {
         &self.0.window
     }
 
+    pub fn open_uris(&self, uris: &[String]) {
+        if uris.is_empty() {
+            return;
+        }
+        let first = &uris[0];
+        self.0.player.open(first);
+        for extra in uris.iter().skip(1) {
+            self.0.player.enqueue(extra);
+        }
+        self.0.root_stack.set_visible_child_name("player");
+    }
+
     pub fn open_paths(&self, paths: &[PathBuf]) {
-        let mut strs: Vec<String> = paths
+        let strs: Vec<String> = paths
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        if strs.is_empty() {
+        self.open_uris(&strs);
+    }
+
+    pub fn prepare_close(&self) {
+        self.record_current_recent();
+        self.uninhibit();
+        kill_thumb_child(&self.0.thumb_child);
+        self.0.thumb_cache.borrow_mut().cleanup();
+    }
+
+    fn record_current_recent(&self) {
+        let path = self.0.current_path.borrow().clone();
+        if path.is_empty() {
             return;
         }
-        let first = strs.remove(0);
-        self.0.player.open(&first);
-        for extra in strs {
-            self.0.player.enqueue(&extra);
+        let title = self.0.title_widget.title().to_string();
+        let pos = self.0.pos.get();
+        let dur = self.0.duration.get();
+        store::record_recent(&path, &title, pos, dur);
+        self.0.last_recent_save.set(Instant::now());
+    }
+
+    fn uninhibit(&self) {
+        let cookie = self.0.inhibit_cookie.get();
+        if cookie != 0 {
+            if let Some(app) = self.0.window.application() {
+                app.uninhibit(cookie);
+            }
+            self.0.inhibit_cookie.set(0);
         }
-        self.0.root_stack.set_visible_child_name("player");
+    }
+
+    fn sync_inhibit(&self) {
+        let should_inhibit = self.0.playing.get() && self.0.has_media.get();
+        let cookie = self.0.inhibit_cookie.get();
+        if should_inhibit && cookie == 0 {
+            if let Some(app) = self.0.window.application() {
+                let c = app.inhibit(
+                    Some(&self.0.window),
+                    gtk4::ApplicationInhibitFlags::IDLE,
+                    Some("Playing video"),
+                );
+                self.0.inhibit_cookie.set(c);
+            }
+        } else if !should_inhibit && cookie != 0 {
+            self.uninhibit();
+        }
+    }
+
+    fn wire_seek_markers(&self) {
+        let weak = Rc::downgrade(&self.0);
+        self.0.seek_markers.set_draw_func(move |_area, cr, w, h| {
+            let Some(i) = weak.upgrade() else { return };
+            let dur = i.duration.get();
+            if dur <= 0.5 || w <= 16 {
+                return;
+            }
+            let pad = 8.0_f64;
+            let track_w = (w as f64 - pad * 2.0).max(1.0);
+            let cy = h as f64 / 2.0;
+
+            // A-B loop range / markers
+            let (a, b) = i.ab_points.get();
+            if let (Some(av), Some(bv)) = (a, b) {
+                let x1 = pad + (av / dur).clamp(0.0, 1.0) * track_w;
+                let x2 = pad + (bv / dur).clamp(0.0, 1.0) * track_w;
+                let left = x1.min(x2);
+                let span = (x2 - x1).abs().max(2.0);
+                cr.set_source_rgba(0.976, 0.941, 0.420, 0.55);
+                cr.rectangle(left, cy - 3.0, span, 6.0);
+                let _ = cr.fill();
+            }
+            for pt in [a, b].into_iter().flatten() {
+                let x = pad + (pt / dur).clamp(0.0, 1.0) * track_w;
+                cr.set_source_rgba(0.976, 0.941, 0.420, 0.95);
+                cr.rectangle(x - 1.0, cy - 5.5, 2.0, 11.0);
+                let _ = cr.fill();
+            }
+
+            // Chapter ticks
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.55);
+            for &t in i.chapter_times.borrow().iter() {
+                if t <= 0.0 || t >= dur {
+                    continue;
+                }
+                let x = pad + (t / dur).clamp(0.0, 1.0) * track_w;
+                cr.rectangle(x - 0.75, cy - 4.0, 1.5, 8.0);
+                let _ = cr.fill();
+            }
+        });
+    }
+
+    fn wire_fullscreen_notify(&self) {
+        let weak = Rc::downgrade(&self.0);
+        self.0.window.connect_fullscreened_notify(move |win| {
+            let Some(i) = weak.upgrade() else { return };
+            i.fs_btn.set_icon_name(if win.is_fullscreen() {
+                "view-restore-symbolic"
+            } else {
+                "view-fullscreen-symbolic"
+            });
+        });
     }
 
     fn show_osd(&self, msg: &str) {
@@ -560,7 +883,9 @@ impl PlayerWin {
         let id = glib::timeout_add_local_once(Duration::from_millis(HIDE_DELAY_MS), move || {
             if let Some(i) = weak.upgrade() {
                 if i.has_media.get() && i.playing.get() && !i.split.shows_sidebar() {
-                    i.top_revealer.set_reveal_child(false);
+                    if i.window.is_fullscreen() {
+                        i.top_revealer.set_reveal_child(false);
+                    }
                     i.bottom_revealer.set_reveal_child(false);
                     i.glarea
                         .set_cursor(gdk::Cursor::from_name("none", None).as_ref());
@@ -626,20 +951,19 @@ impl PlayerWin {
         back10_btn: &gtk4::Button,
         fwd10_btn: &gtk4::Button,
         vol_scale: &gtk4::Scale,
-        speed_list: &gtk4::ListBox,
         tracks_quick_btn: &gtk4::Button,
         fx_quick_btn: &gtk4::Button,
     ) {
         for btn in [open_file_btn, top_open_btn] {
             let this = self.clone();
             btn.connect_clicked(move |_| {
-                pick_files_dialog(&this.0.window, &this.0.player);
+                pick_files_dialog(&this.0.window, &this.0.player, this.0.root_stack.downgrade());
             });
         }
         {
             let this = self.clone();
             open_folder_btn.connect_clicked(move |_| {
-                pick_folder_dialog(&this.0.window, &this.0.player);
+                pick_folder_dialog(&this.0.window, &this.0.player, this.0.root_stack.downgrade());
             });
         }
         {
@@ -713,33 +1037,188 @@ impl PlayerWin {
             });
         }
 
-        // Seek bar scrubbing
+        // Seek bar scrubbing. GtkScale przejmuje gest przeciągania, więc nie da się
+        // wiarygodnie wykryć puszczenia przycisku; suwak „należy” do użytkownika
+        // przez chwilę po ostatniej jego zmianie.
         {
             let this = self.clone();
-            let drag_gesture = gtk4::GestureClick::new();
-            let t1 = this.clone();
-            drag_gesture.connect_pressed(move |_, _, _, _| {
-                t1.0.seeking.set(true);
-            });
-            let t2 = this.clone();
-            drag_gesture.connect_released(move |_, _, _, _| {
-                t2.0.seeking.set(false);
-                t2.0.player.seek_abs(t2.0.seek_adj.value());
-            });
-            self.0.seek.add_controller(drag_gesture);
-
             self.0.seek.connect_change_value(move |_, _, val| {
                 let dur = this.0.duration.get();
                 let target = val.clamp(0.0, dur.max(0.0));
                 this.0.pos.set(target);
                 this.update_time_labels();
+                this.0.user_seek.set(Some(Instant::now()));
                 if this.0.last_seek.get().elapsed().as_millis() >= SEEK_THROTTLE_MS {
                     this.0.last_seek.set(Instant::now());
                     this.0.player.seek_abs(target);
+                } else {
+                    // Ostatnia pozycja przeciągnięcia nie może zginąć w dławieniu.
+                    let late = this.clone();
+                    let stamp = this.0.user_seek.get();
+                    glib::timeout_add_local_once(
+                        Duration::from_millis(SEEK_THROTTLE_MS as u64),
+                        move || {
+                            if late.0.user_seek.get() == stamp {
+                                late.0.last_seek.set(Instant::now());
+                                late.0.player.seek_abs(target);
+                            }
+                        },
+                    );
                 }
                 this.reset_hud_timer();
                 glib::Propagation::Proceed
             });
+
+            // Hover thumbnail preview above scrubber
+            let thumb_pic = gtk4::Picture::builder()
+                .width_request(192)
+                .height_request(108)
+                .content_fit(gtk4::ContentFit::Cover)
+                .can_shrink(true)
+                .build();
+            let thumb_lbl = gtk4::Label::builder()
+                .label("0:00")
+                .css_classes(["lvideos-time"])
+                .build();
+            let thumb_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            thumb_box.append(&thumb_pic);
+            thumb_box.append(&thumb_lbl);
+            let thumb_pop = gtk4::Popover::builder()
+                .autohide(false)
+                .has_arrow(false)
+                .position(gtk4::PositionType::Top)
+                .can_target(false)
+                .child(&thumb_box)
+                .build();
+            thumb_pop.set_parent(&self.0.seek);
+            thumb_pop.add_css_class("lvideos-thumb-pop");
+
+            let thumb_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+            let thumb_seq: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+            let seek_mot = gtk4::EventControllerMotion::new();
+
+            let this_m = self.clone();
+            let pop_m = thumb_pop.clone();
+            let lbl_m = thumb_lbl.clone();
+            let pic_m = thumb_pic.clone();
+            let timer_m = thumb_timer.clone();
+            let seq_m = thumb_seq.clone();
+            // GTK powtarza „ruch” w tym samym punkcie po każdym przeliczeniu układu;
+            // bez tego filtra opóźnienie poniżej nigdy by nie minęło.
+            let last_x = Rc::new(Cell::new(f64::NAN));
+            let last_x_leave = last_x.clone();
+            seek_mot.connect_motion(move |_, x, _| {
+                if (last_x.replace(x) - x).abs() < 0.5 {
+                    return;
+                }
+                let dur = this_m.0.duration.get();
+                let w = this_m.0.seek.width() as f64;
+                if dur <= 0.5 || w <= 4.0 {
+                    pop_m.popdown();
+                    return;
+                }
+                let frac = (x / w).clamp(0.0, 1.0);
+                let target_s = frac * dur;
+                let total = target_s.round() as u64;
+                let h = total / 3600;
+                let m = (total % 3600) / 60;
+                let s = total % 60;
+                if h > 0 {
+                    lbl_m.set_text(&format!("{h}:{m:02}:{s:02}"));
+                } else {
+                    lbl_m.set_text(&format!("{m}:{s:02}"));
+                }
+                pop_m.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, 0, 1, 1)));
+                if !pop_m.is_visible() {
+                    pop_m.popup();
+                }
+
+                if let Some(id) = timer_m.borrow_mut().take() {
+                    id.remove();
+                }
+                let next_seq = seq_m.get().wrapping_add(1);
+                seq_m.set(next_seq);
+
+                let this_d = this_m.clone();
+                let pic_d = pic_m.clone();
+                let seq_d = seq_m.clone();
+                let timer_d = timer_m.clone();
+                let id = glib::timeout_add_local_once(Duration::from_millis(85), move || {
+                    *timer_d.borrow_mut() = None;
+                    let path = this_d.0.current_path.borrow().clone();
+                    if path.is_empty() || path.contains("://") {
+                        return;
+                    }
+                    let bucket = (target_s as u64) / THUMB_BUCKET_SECS;
+                    let cache_key = (path.clone(), bucket);
+                    if let Some(cached) = this_d.0.thumb_cache.borrow().get(&cache_key) {
+                        if seq_d.get() == next_seq {
+                            pic_d.set_filename(Some(&cached));
+                        }
+                        return;
+                    }
+                    let cache_dir = this_d.0.thumb_cache.borrow().dir.clone();
+                    let out = cache_dir.join(format!("thumb-{next_seq}.jpg"));
+                    let out_c = out.clone();
+                    let seek_s = (bucket * THUMB_BUCKET_SECS) as f64;
+                    let child_slot = this_d.0.thumb_child.clone();
+                    let cache_ref = this_d.0.thumb_cache.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let ok = gio::spawn_blocking(move || {
+                            kill_thumb_child(&child_slot);
+                            let _ = std::fs::create_dir_all(&cache_dir);
+                            let child = match std::process::Command::new("ffmpeg")
+                                .args([
+                                    "-loglevel", "error",
+                                    "-ss", &format!("{seek_s:.2}"),
+                                    "-i", &path,
+                                    "-frames:v", "1",
+                                    "-q:v", "6",
+                                    "-vf", "scale=240:-1",
+                                    "-y",
+                                ])
+                                .arg(&out_c)
+                                .spawn()
+                            {
+                                Ok(c) => c,
+                                Err(_) => return false,
+                            };
+                            *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+                            let status = {
+                                let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.take().and_then(|mut c| c.wait().ok())
+                            };
+                            status.is_some_and(|st| st.success())
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if ok {
+                            cache_ref.borrow_mut().insert(cache_key, out.clone());
+                            if seq_d.get() == next_seq {
+                                pic_d.set_filename(Some(&out));
+                            }
+                        } else {
+                            let _ = std::fs::remove_file(&out);
+                        }
+                    });
+                });
+                *timer_m.borrow_mut() = Some(id);
+            });
+
+            let pop_l = thumb_pop.clone();
+            let timer_l = thumb_timer.clone();
+            let seq_l = thumb_seq.clone();
+            let child_l = self.0.thumb_child.clone();
+            seek_mot.connect_leave(move |_| {
+                last_x_leave.set(f64::NAN);
+                seq_l.set(seq_l.get().wrapping_add(1));
+                if let Some(id) = timer_l.borrow_mut().take() {
+                    id.remove();
+                }
+                kill_thumb_child(&child_l);
+                pop_l.popdown();
+            });
+            self.0.seek.add_controller(seek_mot);
         }
 
         // Volume & Mute
@@ -751,6 +1230,7 @@ impl PlayerWin {
                 }
                 let v = s.value();
                 this.0.player.set_volume(v);
+                update_volume_display(&this.0, v);
                 this.show_osd(&format!("Volume {}%", v.round() as i32));
             });
         }
@@ -760,20 +1240,10 @@ impl PlayerWin {
                 if this.0.vol_guard.get() {
                     return;
                 }
-                this.0.player.set("mute", if b.is_active() { "yes" } else { "no" });
-            });
-        }
-
-        // Speed popover
-        {
-            let this = self.clone();
-            let speeds = [0.25f64, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-            speed_list.connect_row_activated(move |_, row| {
-                let idx = row.index() as usize;
-                if let Some(&s) = speeds.get(idx) {
-                    this.0.player.set_speed(s);
-                    this.show_osd(&format!("Speed {s:.2}×"));
-                }
+                let muted = b.is_active();
+                this.0.player.set("mute", if muted { "yes" } else { "no" });
+                update_volume_display(&this.0, this.0.vol_adj.value());
+                this.show_osd(if muted { "Muted" } else { "Unmuted" });
             });
         }
 
@@ -790,13 +1260,13 @@ impl PlayerWin {
         let act_open = gio::SimpleAction::new("open", None);
         let t1 = self.clone();
         act_open.connect_activate(move |_, _| {
-            pick_files_dialog(&t1.0.window, &t1.0.player);
+            pick_files_dialog(&t1.0.window, &t1.0.player, t1.0.root_stack.downgrade());
         });
 
         let act_folder = gio::SimpleAction::new("open-folder", None);
         let t2 = self.clone();
         act_folder.connect_activate(move |_, _| {
-            pick_folder_dialog(&t2.0.window, &t2.0.player);
+            pick_folder_dialog(&t2.0.window, &t2.0.player, t2.0.root_stack.downgrade());
         });
 
         let act_url = gio::SimpleAction::new("open-url", None);
@@ -805,33 +1275,132 @@ impl PlayerWin {
             t3.show_open_url_dialog();
         });
 
-        let act_about = gio::SimpleAction::new("about", None);
+        let act_shortcuts = gio::SimpleAction::new("shortcuts", None);
         let t4 = self.clone();
+        act_shortcuts.connect_activate(move |_, _| {
+            let dialog = adw::ShortcutsDialog::new();
+            let playback = adw::ShortcutsSection::new(Some("Playback"));
+            playback.add(adw::ShortcutsItem::new("Play / Pause", "space"));
+            playback.add(adw::ShortcutsItem::new("Play / Pause", "k"));
+            playback.add(adw::ShortcutsItem::new("Back 10 seconds", "j"));
+            playback.add(adw::ShortcutsItem::new("Forward 10 seconds", "l"));
+            playback.add(adw::ShortcutsItem::new("Seek backward", "Left"));
+            playback.add(adw::ShortcutsItem::new("Seek forward", "Right"));
+            playback.add(adw::ShortcutsItem::new("Volume up", "Up"));
+            playback.add(adw::ShortcutsItem::new("Volume down", "Down"));
+            playback.add(adw::ShortcutsItem::new("Mute", "m"));
+            dialog.add(playback);
+
+            let navigation = adw::ShortcutsSection::new(Some("Navigation"));
+            navigation.add(adw::ShortcutsItem::new("Seek backward 30 s", "<Shift>Left"));
+            navigation.add(adw::ShortcutsItem::new("Seek forward 30 s", "<Shift>Right"));
+            navigation.add(adw::ShortcutsItem::new("Cycle A-B loop", "<Shift>l"));
+            navigation.add(adw::ShortcutsItem::new("Previous frame", "comma"));
+            navigation.add(adw::ShortcutsItem::new("Next frame", "period"));
+            navigation.add(adw::ShortcutsItem::new("Slower playback", "bracketleft"));
+            navigation.add(adw::ShortcutsItem::new("Faster playback", "bracketright"));
+            navigation.add(adw::ShortcutsItem::new("Reset playback speed", "BackSpace"));
+            dialog.add(navigation);
+
+            let panels = adw::ShortcutsSection::new(Some("Panels"));
+            panels.add(adw::ShortcutsItem::new("Queue", "p"));
+            panels.add(adw::ShortcutsItem::new("Tracks & Subtitles", "t"));
+            panels.add(adw::ShortcutsItem::new("Chapters & Bookmarks", "c"));
+            panels.add(adw::ShortcutsItem::new("Video & Audio FX", "x"));
+            panels.add(adw::ShortcutsItem::new("Fullscreen", "f F11"));
+            panels.add(adw::ShortcutsItem::new(
+                "Close panel / Leave fullscreen",
+                "Escape",
+            ));
+            dialog.add(panels);
+
+            let file = adw::ShortcutsSection::new(Some("File"));
+            file.add(adw::ShortcutsItem::new("Open file", "<Control>o"));
+            file.add(adw::ShortcutsItem::new("Open folder", "<Control><Shift>o"));
+            file.add(adw::ShortcutsItem::new("Open URL", "<Control>l"));
+            file.add(adw::ShortcutsItem::new("Screenshot", "s"));
+            file.add(adw::ShortcutsItem::new("Toggle subtitles", "v"));
+            file.add(adw::ShortcutsItem::new("Cycle audio track", "a"));
+            file.add(adw::ShortcutsItem::new("Quit", "q"));
+            dialog.add(file);
+
+            dialog.present(Some(&t4.0.window));
+        });
+
+        let act_about = gio::SimpleAction::new("about", None);
+        let t5 = self.clone();
         act_about.connect_activate(move |_, _| {
             let about = adw::AboutDialog::builder()
                 .application_name("LVideos")
-                .application_icon("dev.crystalde.LVideos")
+                .application_icon(crate::APP_ID)
                 .version(env!("CARGO_PKG_VERSION"))
-                .comments("Native Libadwaita video player for CrystalDE powered by Loafer19/vivi libmpv2 backend")
+                .comments("A native Libadwaita video player for CrystalDE, powered by the vivi libmpv2 backend.")
+                .developer_name("CrystalDE")
+                .developers(vec!["CrystalDE Contributors"])
                 .license_type(gtk4::License::Gpl30)
                 .build();
-            about.present(Some(&t4.0.window));
+            about.present(Some(&t5.0.window));
         });
 
         self.0.window.add_action(&act_open);
         self.0.window.add_action(&act_folder);
         self.0.window.add_action(&act_url);
+        self.0.window.add_action(&act_shortcuts);
         self.0.window.add_action(&act_about);
+
+        if let Some(app) = self.0.window.application() {
+            app.set_accels_for_action("win.open", &["<Control>o"]);
+            app.set_accels_for_action("win.open-folder", &["<Control><Shift>o"]);
+            app.set_accels_for_action("win.open-url", &["<Control>l"]);
+            app.set_accels_for_action("win.shortcuts", &["<Control>question"]);
+        }
     }
 
     fn wire_gestures_and_keys(&self) {
-        // Mouse motion on GLArea reveals HUD
+        // Mouse motion on GLArea reveals HUD; leaving hides quickly
         let motion = gtk4::EventControllerMotion::new();
         let t_mot = self.clone();
         motion.connect_motion(move |_, _, _| {
             t_mot.reset_hud_timer();
         });
+        let t_leave = self.clone();
+        motion.connect_leave(move |_| {
+            if let Some(id) = t_leave.0.hide_source.borrow_mut().take() {
+                id.remove();
+            }
+            let weak = Rc::downgrade(&t_leave.0);
+            let id = glib::timeout_add_local_once(Duration::from_millis(450), move || {
+                if let Some(i) = weak.upgrade() {
+                    if i.has_media.get() && i.playing.get() && !i.split.shows_sidebar() {
+                        if i.window.is_fullscreen() {
+                            i.top_revealer.set_reveal_child(false);
+                        }
+                        i.bottom_revealer.set_reveal_child(false);
+                    }
+                    *i.hide_source.borrow_mut() = None;
+                }
+            });
+            *t_leave.0.hide_source.borrow_mut() = Some(id);
+        });
         self.0.glarea.add_controller(motion);
+
+        // Keep HUD open while hovering bottom/top controls; schedule hide on leave
+        for revealer in [&self.0.bottom_revealer, &self.0.top_revealer] {
+            let hud_mot = gtk4::EventControllerMotion::new();
+            let t_enter = self.clone();
+            hud_mot.connect_enter(move |_, _, _| {
+                if let Some(id) = t_enter.0.hide_source.borrow_mut().take() {
+                    id.remove();
+                }
+                t_enter.0.top_revealer.set_reveal_child(true);
+                t_enter.0.bottom_revealer.set_reveal_child(true);
+            });
+            let t_lv = self.clone();
+            hud_mot.connect_leave(move |_| {
+                t_lv.reset_hud_timer();
+            });
+            revealer.add_controller(hud_mot);
+        }
 
         // Single click = play/pause, Double click = fullscreen
         let click = gtk4::GestureClick::new();
@@ -846,14 +1415,23 @@ impl PlayerWin {
         });
         self.0.glarea.add_controller(click);
 
-        // Scroll wheel = volume
+        // Scroll wheel = volume (Alt+Scroll = video zoom)
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
         let t_scr = self.clone();
-        scroll.connect_scroll(move |_, _, dy| {
-            let cur = t_scr.0.vol_adj.value();
-            let next = (cur - dy * 5.0).clamp(0.0, 150.0);
-            t_scr.0.player.set_volume(next);
-            t_scr.show_osd(&format!("Volume {}%", next.round() as i32));
+        let zoom_val = Rc::new(Cell::new(0.0f64));
+        scroll.connect_scroll(move |ctrl, _, dy| {
+            if ctrl.current_event_state().contains(gdk::ModifierType::ALT_MASK) {
+                let next = (zoom_val.get() - dy * 0.10).clamp(-0.5, 2.0);
+                zoom_val.set(next);
+                t_scr.0.player.set_f64("video-zoom", next);
+                let pct = (2.0f64.powf(next) * 100.0).round() as i32;
+                t_scr.show_osd(&format!("Zoom {pct}%"));
+            } else {
+                let cur = t_scr.0.vol_adj.value();
+                let next = (cur - dy * 5.0).clamp(0.0, 150.0);
+                t_scr.apply_volume(next);
+                t_scr.show_osd(&format!("Volume {}%", next.round() as i32));
+            }
             glib::Propagation::Stop
         });
         self.0.glarea.add_controller(scroll);
@@ -863,8 +1441,15 @@ impl PlayerWin {
         let t_key = self.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             t_key.reset_hud_timer();
+            // Strzałki na przełączniku z Calcite zmieniają zakładkę, nie przewijają filmu.
+            let on_switcher = gtk4::prelude::GtkWindowExt::focus(&t_key.0.window)
+                .is_some_and(|w| w.is::<calcite::segmented::Segmented>());
+            if on_switcher
+                && matches!(key, gdk::Key::Left | gdk::Key::Right | gdk::Key::Home | gdk::Key::End)
+            {
+                return glib::Propagation::Proceed;
+            }
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             match key {
                 gdk::Key::space | gdk::Key::k | gdk::Key::K => {
                     t_key.0.player.toggle_pause();
@@ -901,13 +1486,13 @@ impl PlayerWin {
                 }
                 gdk::Key::Up => {
                     let v = (t_key.0.vol_adj.value() + 5.0).min(150.0);
-                    t_key.0.player.set_volume(v);
+                    t_key.apply_volume(v);
                     t_key.show_osd(&format!("Volume {}%", v.round() as i32));
                     glib::Propagation::Stop
                 }
                 gdk::Key::Down => {
                     let v = (t_key.0.vol_adj.value() - 5.0).max(0.0);
-                    t_key.0.player.set_volume(v);
+                    t_key.apply_volume(v);
                     t_key.show_osd(&format!("Volume {}%", v.round() as i32));
                     glib::Propagation::Stop
                 }
@@ -922,7 +1507,7 @@ impl PlayerWin {
                 gdk::Key::Escape => {
                     if t_key.0.split.shows_sidebar() {
                         t_key.0.split.set_show_sidebar(false);
-                    } else if t_key.0.fullscreen.get() {
+                    } else if t_key.0.window.is_fullscreen() {
                         t_key.toggle_fullscreen();
                     }
                     glib::Propagation::Stop
@@ -983,10 +1568,6 @@ impl PlayerWin {
                     t_key.0.player.run("frame-step");
                     glib::Propagation::Stop
                 }
-                gdk::Key::o | gdk::Key::O if ctrl => {
-                    pick_files_dialog(&t_key.0.window, &t_key.0.player);
-                    glib::Propagation::Stop
-                }
                 gdk::Key::q | gdk::Key::Q => {
                     t_key.0.window.close();
                     glib::Propagation::Stop
@@ -1011,15 +1592,19 @@ impl PlayerWin {
         self.0.window.add_controller(drop);
     }
 
+    fn apply_volume(&self, value: f64) {
+        self.0.vol_guard.set(true);
+        self.0.vol_adj.set_value(value);
+        self.0.vol_guard.set(false);
+        self.0.player.set_volume(value);
+        update_volume_display(&self.0, value);
+    }
+
     fn toggle_fullscreen(&self) {
-        let next = !self.0.fullscreen.get();
-        self.0.fullscreen.set(next);
-        if next {
-            self.0.window.fullscreen();
-            self.0.fs_btn.set_icon_name("view-restore-symbolic");
-        } else {
+        if self.0.window.is_fullscreen() {
             self.0.window.unfullscreen();
-            self.0.fs_btn.set_icon_name("view-fullscreen-symbolic");
+        } else {
+            self.0.window.fullscreen();
         }
     }
 
@@ -1045,7 +1630,9 @@ impl PlayerWin {
         self.0.pos_label.set_text(&store::format_time(pos));
         if self.0.remaining_mode.get() && dur > 0.0 {
             let rem = (dur - pos).max(0.0);
-            self.0.dur_label.set_text(&format!("−{}", store::format_time(rem)));
+            self.0
+                .dur_label
+                .set_text(&format!("−{}", store::format_time(rem)));
         } else {
             self.0.dur_label.set_text(&store::format_time(dur));
         }
@@ -1053,6 +1640,8 @@ impl PlayerWin {
 
     fn sync_ab_chip(&self) {
         let (a, b) = abloop::current_points(&self.0.player);
+        self.0.ab_points.set((a, b));
+        self.0.seek_markers.queue_draw();
         if a.is_some() || b.is_some() {
             self.0.ab_chip.set_text(&abloop::state_text(a, b));
             self.0.ab_chip.set_visible(true);
@@ -1061,43 +1650,39 @@ impl PlayerWin {
         }
     }
 
+    fn sync_chapters_overlay(&self) {
+        let times: Vec<f64> = self
+            .0
+            .player
+            .chapters()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        *self.0.chapter_times.borrow_mut() = times;
+        self.0.seek_markers.queue_draw();
+    }
+
     fn refresh_recent(&self) {
-        for row in self.0.recent_rows.borrow_mut().drain(..) {
-            self.0.recent_group.remove(&row);
-        }
+        self.0.recent_flow.remove_all();
         let items = store::load_recent();
         self.0.recent_group.set_visible(!items.is_empty());
+        let dir = self.0.thumb_cache.borrow().dir.clone();
         for item in items.into_iter().take(6) {
-            let sub = if item.duration > 1.0 {
-                format!(
-                    "{} / {}",
-                    store::format_time(item.position),
-                    store::format_time(item.duration)
-                )
-            } else {
-                store::format_time(item.position)
-            };
-            let row = adw::ActionRow::builder()
-                .title(&item.title)
-                .subtitle(&sub)
-                .activatable(true)
-                .build();
-            row.add_prefix(&gtk4::Image::from_icon_name("media-playback-start-symbolic"));
+            let card = recent_card(&item, &dir);
             let this = self.clone();
             let path = item.path.clone();
-            row.connect_activated(move |_| {
+            card.connect_clicked(move |_| {
                 this.0.player.open(&path);
                 this.0.root_stack.set_visible_child_name("player");
             });
-            self.0.recent_group.add(&row);
-            self.0.recent_rows.borrow_mut().push(row);
+            self.0.recent_flow.append(&card);
         }
     }
 
     fn show_open_url_dialog(&self) {
         let dialog = adw::AlertDialog::builder()
             .heading("Open Network Stream")
-            .body("Enter a video or stream URL (HTTP, HTTPS, RTSP)")
+            .body("Enter a video or stream URL (HTTP, HTTPS, RTSP).")
             .build();
         let entry = gtk4::Entry::builder()
             .placeholder_text("https://…")
@@ -1121,202 +1706,354 @@ impl PlayerWin {
         dialog.present(Some(&self.0.window));
     }
 
-    fn start_event_pump(&self, rx: Receiver<PlayerEvent>, mpris_rx: Receiver<mpris::Cmd>) {
-        let weak = Rc::downgrade(&self.0);
-        glib::timeout_add_local(Duration::from_millis(20), move || {
-            let Some(i) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let this = PlayerWin(i.clone());
+    pub fn drain_events(&self) {
+        let i = &self.0;
+        let rx = i.rx.borrow();
+        let mpris_rx = i.mpris_rx.borrow();
+        let mut state_dirty = false;
 
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    PlayerEvent::TimePos(v) => {
-                        i.pos.set(v);
-                        if !i.seeking.get() {
-                            i.seek_adj.set_value(v);
-                        }
-                        this.update_time_labels();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                PlayerEvent::TimePos(v) => {
+                    i.pos.set(v);
+                    let held = i.user_seek.get().is_some_and(|t| t.elapsed() < SEEK_HOLD);
+                    if !held {
+                        i.seek_adj.set_value(v);
                     }
-                    PlayerEvent::Duration(v) => {
-                        i.duration.set(v);
-                        i.seek_adj.set_upper(v.max(1.0));
-                        this.update_time_labels();
+                    self.update_time_labels();
+                    if i.playing.get()
+                        && i.last_recent_save.get().elapsed().as_secs() >= RECENT_SAVE_INTERVAL_SECS
+                    {
+                        self.record_current_recent();
                     }
-                    PlayerEvent::Pause(paused) => {
-                        i.playing.set(!paused);
-                        i.play_btn.set_icon_name(if paused {
-                            "media-playback-start-symbolic"
-                        } else {
-                            "media-playback-pause-symbolic"
-                        });
-                        if paused {
-                            i.top_revealer.set_reveal_child(true);
-                            i.bottom_revealer.set_reveal_child(true);
-                            i.glarea.set_cursor(None);
-                        } else {
-                            this.reset_hud_timer();
-                        }
+                    state_dirty = true;
+                }
+                PlayerEvent::Duration(v) => {
+                    i.duration.set(v);
+                    i.seek_adj.set_upper(v.max(1.0));
+                    // Pozycja mogła przyjść przed długością i zostać przycięta.
+                    i.seek_adj.set_value(i.pos.get());
+                    i.seek_markers.queue_draw();
+                    self.update_time_labels();
+                    state_dirty = true;
+                }
+                PlayerEvent::Pause(paused) => {
+                    i.playing.set(!paused);
+                    i.play_btn.set_icon_name(if paused {
+                        "media-playback-start-symbolic"
+                    } else {
+                        "media-playback-pause-symbolic"
+                    });
+                    if paused {
+                        i.top_revealer.set_reveal_child(true);
+                        i.bottom_revealer.set_reveal_child(true);
+                        i.glarea.set_cursor(None);
+                        self.record_current_recent();
+                    } else {
+                        self.reset_hud_timer();
                     }
-                    PlayerEvent::Volume(v) => {
-                        i.vol_guard.set(true);
-                        i.vol_adj.set_value(v);
-                        i.vol_guard.set(false);
-                        let icon = if v <= 0.1 {
-                            "audio-volume-muted-symbolic"
-                        } else if v < 35.0 {
-                            "audio-volume-low-symbolic"
-                        } else if v < 75.0 {
-                            "audio-volume-medium-symbolic"
-                        } else {
-                            "audio-volume-high-symbolic"
-                        };
-                        i.vol_btn.set_icon_name(icon);
+                    self.sync_inhibit();
+                    state_dirty = true;
+                }
+                PlayerEvent::Volume(v) => {
+                    i.vol_guard.set(true);
+                    i.vol_adj.set_value(v);
+                    i.vol_guard.set(false);
+                    update_volume_display(i, v);
+                    state_dirty = true;
+                }
+                PlayerEvent::Mute(m) => {
+                    i.vol_guard.set(true);
+                    i.mute_btn.set_active(m);
+                    i.vol_guard.set(false);
+                    update_volume_display(i, i.vol_adj.value());
+                }
+                PlayerEvent::Speed(s) => {
+                    i.current_speed.set(s);
+                    i.speed_label.set_text(&speed_text(s));
+                    sync_speed_checks(&i.speed_checks.borrow(), s);
+                    state_dirty = true;
+                }
+                PlayerEvent::Buffering(b) => {
+                    i.buffering_box.set_visible(b);
+                }
+                PlayerEvent::Title(t) => {
+                    if !t.is_empty() {
+                        i.title_widget.set_title(&t);
+                        i.window.set_title(Some(&format!("{t} — LVideos")));
+                        state_dirty = true;
                     }
-                    PlayerEvent::Mute(m) => {
-                        i.vol_guard.set(true);
-                        i.mute_btn.set_active(m);
-                        i.vol_guard.set(false);
-                        if m {
-                            i.vol_btn.set_icon_name("audio-volume-muted-symbolic");
-                        }
-                    }
-                    PlayerEvent::Speed(s) => {
-                        i.speed_label.set_text(&format!("{s:.2}×"));
-                    }
-                    PlayerEvent::Buffering(b) => {
-                        i.buffering_box.set_visible(b);
-                    }
-                    PlayerEvent::Title(t) => {
-                        if !t.is_empty() {
-                            i.title_widget.set_title(&t);
-                            i.window.set_title(Some(&format!("{t} — LVideos")));
-                        }
-                    }
-                    PlayerEvent::StartFile => {
-                        i.has_media.set(true);
-                        i.root_stack.set_visible_child_name("player");
-                        i.buffering_box.set_visible(false);
-                        this.reset_hud_timer();
-                    }
-                    PlayerEvent::FileLoaded => {
-                        i.has_media.set(true);
-                        i.root_stack.set_visible_child_name("player");
-                        i.buffering_box.set_visible(false);
-                        i.fx_state.borrow().apply_all(&i.player);
-                        let path = i.player.get("path").unwrap_or_default();
-                        let title = i
-                            .player
-                            .get("media-title")
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| store::display_name(&path));
-                        i.title_widget.set_title(&title);
-                        i.window.set_title(Some(&format!("{title} — LVideos")));
-                        let badge = i.player.media_badge();
-                        i.badge_label.set_text(&badge);
-                        i.badge_label.set_visible(!badge.is_empty());
+                }
+                PlayerEvent::StartFile => {
+                    i.pos.set(0.0);
+                    i.duration.set(0.0);
+                    i.user_seek.set(None);
+                    i.seek_adj.set_value(0.0);
+                    self.update_time_labels();
+                    i.has_media.set(true);
+                    i.root_stack.set_visible_child_name("player");
+                    i.buffering_box.set_visible(false);
+                    self.reset_hud_timer();
+                    self.sync_inhibit();
+                    state_dirty = true;
+                }
+                PlayerEvent::FileLoaded => {
+                    i.has_media.set(true);
+                    i.root_stack.set_visible_child_name("player");
+                    i.buffering_box.set_visible(false);
+                    i.fx_state.borrow().apply_all(&i.player);
+                    let path = i.player.get("path").unwrap_or_default();
+                    *i.current_path.borrow_mut() = path.clone();
+                    let title = i
+                        .player
+                        .get("media-title")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| store::display_name(&path));
+                    i.title_widget.set_title(&title);
+                    i.window.set_title(Some(&format!("{title} — LVideos")));
+                    let badge = i.player.media_badge();
+                    i.badge_label.set_text(&badge);
+                    i.badge_label.set_visible(!badge.is_empty());
 
-                        let delay = suboffset::apply_saved(&i.player);
-                        i.sidebar.sync_sub_delay(delay);
+                    let delay = suboffset::apply_saved(&i.player);
+                    i.sidebar.sync_sub_delay(delay);
 
-                        let pos = i.player.get_f64("time-pos").unwrap_or(0.0);
-                        let dur = i.player.get_f64("duration").unwrap_or(0.0);
-                        store::record_recent(&path, &title, pos, dur);
-                        i.sidebar.refresh_lists(&i.player);
-                        i.sidebar.sync_ab_loop(&i.player);
-                        this.sync_ab_chip();
-                        this.refresh_recent();
+                    let pos = i.player.get_f64("time-pos").unwrap_or(0.0);
+                    let dur = i.player.get_f64("duration").unwrap_or(0.0);
+                    i.pos.set(pos);
+                    i.duration.set(dur);
+                    i.seek_adj.set_upper(dur.max(1.0));
+                    i.seek_adj.set_value(pos);
+                    self.update_time_labels();
+                    i.last_recent_save.set(Instant::now());
+                    store::record_recent(&path, &title, pos, dur);
+                    i.sidebar.refresh_lists(&i.player);
+                    i.sidebar.sync_ab_loop(&i.player);
+                    self.sync_ab_chip();
+                    self.sync_chapters_overlay();
+                    self.refresh_recent();
+                    self.sync_inhibit();
+                    state_dirty = true;
+                }
+                PlayerEvent::PlaybackRestart => {
+                    i.buffering_box.set_visible(false);
+                    let badge = i.player.media_badge();
+                    i.badge_label.set_text(&badge);
+                    i.badge_label.set_visible(!badge.is_empty());
+                }
+                PlayerEvent::TrackCount(_) | PlayerEvent::ListsChanged => {
+                    let q = i.player.queue();
+                    let cur_idx = q.iter().position(|(_, c)| *c);
+                    i.prev_btn.set_sensitive(cur_idx.is_some_and(|idx| idx > 0));
+                    i.next_btn
+                        .set_sensitive(cur_idx.is_some_and(|idx| idx + 1 < q.len()));
+                    i.sidebar.refresh_lists(&i.player);
+                    self.sync_chapters_overlay();
+                    state_dirty = true;
+                }
+                PlayerEvent::AbLoop => {
+                    i.sidebar.sync_ab_loop(&i.player);
+                    self.sync_ab_chip();
+                }
+                PlayerEvent::LoopShuffle => {
+                    i.sidebar.sync_loop_shuffle(&i.player);
+                }
+                PlayerEvent::EndFile(err) => {
+                    if err {
+                        self.show_osd("Failed to open media");
                     }
-                    PlayerEvent::PlaybackRestart => {
-                        i.buffering_box.set_visible(false);
-                        let badge = i.player.media_badge();
-                        i.badge_label.set_text(&badge);
-                        i.badge_label.set_visible(!badge.is_empty());
-                    }
-                    PlayerEvent::TrackCount(_) | PlayerEvent::ListsChanged => {
-                        let q = i.player.queue();
-                        let cur_idx = q.iter().position(|(_, c)| *c);
-                        i.prev_btn.set_sensitive(cur_idx.is_some_and(|idx| idx > 0));
-                        i.next_btn
-                            .set_sensitive(cur_idx.is_some_and(|idx| idx + 1 < q.len()));
-                        i.sidebar.refresh_lists(&i.player);
-                    }
-                    PlayerEvent::AbLoop => {
-                        i.sidebar.sync_ab_loop(&i.player);
-                        this.sync_ab_chip();
-                    }
-                    PlayerEvent::LoopShuffle => {
-                        i.sidebar.sync_loop_shuffle(&i.player);
-                    }
-                    PlayerEvent::EndFile(err) => {
-                        if err {
-                            this.show_osd("Failed to open media");
-                        }
-                        if let (Some(path), Some(pos), Some(dur)) = (
-                            i.player.get("path"),
-                            i.player.get_f64("time-pos"),
-                            i.player.get_f64("duration"),
-                        ) {
-                            store::record_recent(&path, &i.title_widget.title(), pos, dur);
-                        }
-                    }
-                    PlayerEvent::Log(prefix, text) => {
-                        if std::env::var_os("LVIDEOS_LOG").is_some() {
-                            eprintln!("[mpv/{prefix}] {text}");
-                        }
+                    self.record_current_recent();
+                    self.uninhibit();
+                    state_dirty = true;
+                }
+                PlayerEvent::Log(prefix, text) => {
+                    if std::env::var_os("LVIDEOS_LOG").is_some() {
+                        eprintln!("[mpv/{prefix}] {text}");
                     }
                 }
             }
+        }
 
-            while let Ok(cmd) = mpris_rx.try_recv() {
-                match cmd {
-                    mpris::Cmd::PlayPause => i.player.toggle_pause(),
-                    mpris::Cmd::Play => i.player.set("pause", "no"),
-                    mpris::Cmd::Pause => i.player.set("pause", "yes"),
-                    mpris::Cmd::Stop => {
-                        i.player.save_position();
-                        i.player.run("stop");
-                        i.has_media.set(false);
-                        i.playing.set(false);
-                        i.root_stack.set_visible_child_name("welcome");
-                        this.refresh_recent();
-                    }
-                    mpris::Cmd::Next => i.player.playlist_step(true),
-                    mpris::Cmd::Previous => i.player.playlist_step(false),
-                    mpris::Cmd::Seek(d) => i.player.seek_rel(d),
-                    mpris::Cmd::SetPosition(t) => i.player.seek_abs(t),
-                    mpris::Cmd::Volume(v) => i.player.set_volume(v),
-                    mpris::Cmd::Open(u) => {
-                        i.player.open(&u);
-                        i.root_stack.set_visible_child_name("player");
-                    }
-                    mpris::Cmd::Raise => i.window.present(),
-                    mpris::Cmd::Quit => i.window.close(),
+        while let Ok(cmd) = mpris_rx.try_recv() {
+            match cmd {
+                mpris::Cmd::PlayPause => i.player.toggle_pause(),
+                mpris::Cmd::Play => i.player.set("pause", "no"),
+                mpris::Cmd::Pause => i.player.set("pause", "yes"),
+                mpris::Cmd::Stop => {
+                    self.record_current_recent();
+                    i.player.save_position();
+                    i.player.run("stop");
+                    i.has_media.set(false);
+                    i.playing.set(false);
+                    i.current_path.borrow_mut().clear();
+                    self.uninhibit();
+                    i.root_stack.set_visible_child_name("welcome");
+                    self.refresh_recent();
+                    state_dirty = true;
                 }
+                mpris::Cmd::Next => i.player.playlist_step(true),
+                mpris::Cmd::Previous => i.player.playlist_step(false),
+                mpris::Cmd::Seek(d) => i.player.seek_rel(d),
+                mpris::Cmd::SetPosition(t) => i.player.seek_abs(t),
+                mpris::Cmd::Volume(v) => {
+                    self.apply_volume(v);
+                    state_dirty = true;
+                }
+                mpris::Cmd::Open(u) => {
+                    i.player.open(&u);
+                    i.root_stack.set_visible_child_name("player");
+                }
+                mpris::Cmd::Raise => i.window.present(),
+                mpris::Cmd::Quit => i.window.close(),
             }
+        }
 
+        if state_dirty {
             i.mpris.update(mpris::State {
                 playing: i.playing.get(),
                 has_media: i.has_media.get(),
                 title: i.title_widget.title().to_string(),
-                url: i.player.get("path").unwrap_or_default(),
+                url: i.current_path.borrow().clone(),
                 length: i.duration.get(),
                 position: i.pos.get(),
                 volume: i.vol_adj.value(),
-                rate: i.player.get_f64("speed").unwrap_or(1.0),
+                rate: i.current_speed.get(),
                 can_next: i.next_btn.is_sensitive(),
                 can_prev: i.prev_btn.is_sensitive(),
             });
-
-            glib::ControlFlow::Continue
-        });
+        }
     }
 }
 
-fn pick_files_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
+fn recent_card(item: &store::RecentItem, cache: &std::path::Path) -> gtk4::Button {
+    let picture = gtk4::Picture::builder()
+        .content_fit(gtk4::ContentFit::Cover)
+        .can_shrink(true)
+        .height_request(132)
+        .build();
+    let progress = gtk4::ProgressBar::builder()
+        .fraction((item.position / item.duration.max(1.0)).clamp(0.0, 1.0))
+        .valign(gtk4::Align::End)
+        .css_classes(["lvideos-card-progress"])
+        .build();
+    let art = gtk4::Overlay::builder()
+        .child(&picture)
+        .css_classes(["lvideos-card-art"])
+        .overflow(gtk4::Overflow::Hidden)
+        .build();
+    art.add_overlay(&progress);
+
+    let title = gtk4::Label::builder()
+        .label(&item.title)
+        .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+        .max_width_chars(18)
+        .css_classes(["lvideos-card-title"])
+        .build();
+    let left = (item.duration - item.position).max(0.0);
+    let time = gtk4::Label::builder()
+        .label(if item.duration > 1.0 {
+            format!("{} left", store::format_time(left))
+        } else {
+            store::format_time(item.position)
+        })
+        .xalign(0.0)
+        .css_classes(["caption", "dim-label", "numeric"])
+        .build();
+    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    col.append(&art);
+    col.append(&title);
+    col.append(&time);
+
+    if !item.path.contains("://") {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&item.path, item.position as u64 / 30).hash(&mut h);
+        let out = cache.join(format!("recent-{:x}.jpg", h.finish()));
+        let (path, dir, seek) = (item.path.clone(), cache.to_path_buf(), item.position);
+        let picture = picture.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let file = out.clone();
+            let ok = gio::spawn_blocking(move || {
+                file.is_file()
+                    || (std::fs::create_dir_all(&dir).is_ok()
+                        && std::process::Command::new("ffmpeg")
+                            .args(["-loglevel", "error", "-ss", &format!("{seek:.2}"), "-i", &path])
+                            .args(["-frames:v", "1", "-vf", "scale=480:-1", "-y"])
+                            .arg(&file)
+                            .status()
+                            .is_ok_and(|s| s.success()))
+            })
+            .await
+            .unwrap_or(false);
+            if ok {
+                picture.set_filename(Some(&out));
+            }
+        });
+    }
+
+    gtk4::Button::builder()
+        .child(&col)
+        .tooltip_text(&item.path)
+        .css_classes(["flat", "calcite-card"])
+        .build()
+}
+
+fn kill_thumb_child(slot: &Arc<Mutex<Option<Child>>>) {
+    if let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn icon_text_button(icon: &str, text: &str) -> gtk4::Button {
+    let button = gtk4::Button::new();
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    content.append(&gtk4::Image::from_icon_name(icon));
+    content.append(&gtk4::Label::new(Some(text)));
+    button.set_child(Some(&content));
+    button
+}
+
+fn speed_text(speed: f64) -> String {
+    format!("{speed:.2}×")
+}
+
+fn sync_speed_checks(checks: &[(f64, gtk4::Image)], current: f64) {
+    for (speed, check) in checks {
+        check.set_visible((*speed - current).abs() < 0.001);
+    }
+}
+
+fn volume_icon(volume: f64, muted: bool) -> &'static str {
+    if muted || volume <= 0.5 {
+        "audio-volume-muted-symbolic"
+    } else if volume < 35.0 {
+        "audio-volume-low-symbolic"
+    } else if volume < 75.0 {
+        "audio-volume-medium-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    }
+}
+
+fn update_volume_display(inner: &Inner, volume: f64) {
+    inner
+        .vol_label
+        .set_text(&format!("{}%", volume.round() as i32));
+    inner
+        .vol_btn
+        .set_icon_name(volume_icon(volume, inner.mute_btn.is_active()));
+}
+
+fn pick_files_dialog(
+    win: &adw::ApplicationWindow,
+    player: &Rc<Player>,
+    stack_weak: glib::WeakRef<gtk4::Stack>,
+) {
     let filter = gtk4::FileFilter::new();
     filter.set_name(Some("Video & Media"));
-    for ext in store::VIDEO_EXTS {
+    for ext in store::VIDEO_EXTS.iter().chain(store::AUDIO_EXTS.iter()) {
         filter.add_suffix(ext);
     }
     let filters = gio::ListStore::new::<gtk4::FileFilter>();
@@ -1340,6 +2077,9 @@ fn pick_files_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
                 }
             }
             if let Some(first) = paths.first() {
+                if let Some(st) = stack_weak.upgrade() {
+                    st.set_visible_child_name("player");
+                }
                 p.open(first);
                 for extra in paths.iter().skip(1) {
                     p.enqueue(extra);
@@ -1349,7 +2089,11 @@ fn pick_files_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
     });
 }
 
-fn pick_folder_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
+fn pick_folder_dialog(
+    win: &adw::ApplicationWindow,
+    player: &Rc<Player>,
+    stack_weak: glib::WeakRef<gtk4::Stack>,
+) {
     let dialog = gtk4::FileDialog::builder().title("Open Folder").build();
     let p = player.clone();
     dialog.select_folder(Some(win), gio::Cancellable::NONE, move |res| {
@@ -1365,6 +2109,9 @@ fn pick_folder_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
                     .collect();
                 files.sort();
                 if let Some(first) = files.first() {
+                    if let Some(st) = stack_weak.upgrade() {
+                        st.set_visible_child_name("player");
+                    }
                     p.open(first);
                     for extra in files.iter().skip(1) {
                         p.enqueue(extra);

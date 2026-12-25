@@ -1,37 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="1" stop-color="#e2e6ee"/>
-    </linearGradient>
-    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.55"/>
-      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0.0"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#7c4dff"/>
-      <stop offset="1" stop-color="#b388ff"/>
-    </linearGradient>
-    <linearGradient id="accent2" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#5e35b1"/>
-      <stop offset="1" stop-color="#9575cd"/>
-    </linearGradient>
-    <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1c2030" flood-opacity="0.30"/>
-    </filter>
-    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="3.2" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-  </defs>
-  <g filter="url(#drop)">
-    <rect x="8" y="8" width="112" height="112" rx="27" fill="url(#plate)"/>
-    <rect x="8" y="8" width="112" height="112" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.9" stroke-width="1"/>
-    <rect x="9.5" y="9.5" width="109" height="52" rx="25.5" fill="url(#sheen)"/>
-    <rect x="26" y="34" width="76" height="60" rx="12" fill="url(#accent)" filter="url(#glow)"/>
-    <rect x="26" y="34" width="76" height="60" rx="12" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.5"/>
-    <rect x="29" y="37" width="70" height="22" rx="9" fill="#ffffff" opacity="0.14"/>
-    <path d="M56 50 L56 78 L78 64 Z" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+  <title>LVideos App Icon</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path id="Plate" d="M34 6 L94 6 C109.464 6 122 18.536 122 34 L122 94 C122 109.464 109.464 122 94 122 L34 122 C18.536 122 6 109.464 6 94 L6 34 C6 18.536 18.536 6 34 6 Z" fill="#3584e4"/>
+    <path id="Screen" d="M38 30 L90 30 C98.837 30 106 37.163 106 46 L106 82 C106 90.837 98.837 98 90 98 L38 98 C29.163 98 22 90.837 22 82 L22 46 C22 37.163 29.163 30 38 30 Z" fill="#0b2a4a"/>
+    <path id="Play" d="M56 47 L56 81 L83 64 Z" fill="#ffffff"/>
   </g>
 </svg>
