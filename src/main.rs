@@ -1,6 +1,7 @@
 //! LVideos — native GTK4/Libadwaita video player for CrystalDE using Loafer19/vivi libmpv2 backend.
 
 mod backend;
+mod frames;
 mod sidebar;
 mod win;
 

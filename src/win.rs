@@ -8,75 +8,25 @@ use crate::backend::{
     render::{self, GtkMpvRender},
     store, suboffset,
 };
+use crate::frames::Frames;
 use crate::sidebar::SidebarUi;
 use gtk4::glib;
 use gtk4::prelude::*;
+use gtk4::gdk::prelude::GdkCairoContextExt;
 use gtk4::{gdk, gio};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::process::Child;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const HIDE_DELAY_MS: u64 = 1_500;
 const SEEK_THROTTLE_MS: u128 = 80;
 const SEEK_HOLD: Duration = Duration::from_millis(300);
 const RECENT_SAVE_INTERVAL_SECS: u64 = 10;
-const THUMB_BUCKET_SECS: u64 = 2;
-const THUMB_CACHE_MAX: usize = 64;
 const SPEEDS: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
-
-struct ThumbCache {
-    dir: PathBuf,
-    map: HashMap<(String, u64), PathBuf>,
-    order: VecDeque<(String, u64)>,
-}
-
-impl ThumbCache {
-    fn new() -> Self {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!("lvideos-thumbs-{}", std::process::id()));
-        Self {
-            dir,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&self, key: &(String, u64)) -> Option<PathBuf> {
-        let p = self.map.get(key)?;
-        p.exists().then(|| p.clone())
-    }
-
-    fn insert(&mut self, key: (String, u64), path: PathBuf) {
-        if self.map.contains_key(&key) {
-            return;
-        }
-        while self.order.len() >= THUMB_CACHE_MAX {
-            if let Some(old_key) = self.order.pop_front() {
-                if let Some(old_path) = self.map.remove(&old_key) {
-                    let _ = std::fs::remove_file(old_path);
-                }
-            }
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, path);
-    }
-
-    fn cleanup(&mut self) {
-        self.map.clear();
-        self.order.clear();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 #[derive(Clone)]
 pub struct PlayerWin(Rc<Inner>);
@@ -138,8 +88,9 @@ struct Inner {
     last_seek: Cell<Instant>,
     hide_source: RefCell<Option<glib::SourceId>>,
     osd_source: Rc<RefCell<Option<glib::SourceId>>>,
-    thumb_child: Arc<Mutex<Option<Child>>>,
-    thumb_cache: Rc<RefCell<ThumbCache>>,
+    frames: Frames,
+    top_right: gtk4::Revealer,
+    fitted_path: RefCell<String>,
 }
 
 impl PlayerWin {
@@ -292,23 +243,39 @@ impl PlayerWin {
             .build();
         top_menu_btn.set_menu_model(Some(&menu));
 
-        let top_header = adw::HeaderBar::builder().css_classes(["flat"]).build();
-        top_header.set_title_widget(Some(&title_widget));
-        top_header.pack_start(&top_open_btn);
-        top_header.pack_end(&top_menu_btn);
-        top_header.pack_end(&sidebar_toggle_btn);
-        top_header.pack_end(&badge_label);
+        let pill = |halign: gtk4::Align| {
+            let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            b.set_css_classes(&["lvideos-pill"]);
+            b.set_halign(halign);
+            b
+        };
+        let left_pill = pill(gtk4::Align::Start);
+        left_pill.append(&gtk4::WindowControls::new(gtk4::PackType::Start));
+        left_pill.append(&title_widget);
+        let right_pill = pill(gtk4::Align::End);
+        right_pill.append(&badge_label);
+        right_pill.append(&top_open_btn);
+        right_pill.append(&sidebar_toggle_btn);
+        right_pill.append(&top_menu_btn);
+        right_pill.append(&gtk4::WindowControls::new(gtk4::PackType::End));
 
-        let top_scrim = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        top_scrim.set_css_classes(&["lvideos-topbar"]);
-        top_scrim.append(&top_header);
-
-        let top_revealer = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::Crossfade)
-            .transition_duration(180)
-            .reveal_child(true)
-            .valign(gtk4::Align::Start)
-            .child(&top_scrim)
+        let top_revealer_for = |child: &gtk4::Box, halign: gtk4::Align| {
+            let handle = gtk4::WindowHandle::new();
+            handle.set_child(Some(child));
+            gtk4::Revealer::builder()
+                .transition_type(gtk4::RevealerTransitionType::Crossfade)
+                .transition_duration(220)
+                .reveal_child(true)
+                .halign(halign)
+                .valign(gtk4::Align::Start)
+                .child(&handle)
+                .build()
+        };
+        let top_revealer = top_revealer_for(&left_pill, gtk4::Align::Start);
+        let top_right = top_revealer_for(&right_pill, gtk4::Align::End);
+        top_revealer
+            .bind_property("reveal-child", &top_right, "reveal-child")
+            .sync_create()
             .build();
 
         // Center OSD feedback + buffering
@@ -343,13 +310,16 @@ impl PlayerWin {
 
         let seek_markers = gtk4::DrawingArea::new();
         seek_markers.set_hexpand(true);
-        seek_markers.set_vexpand(true);
-        seek_markers.set_can_target(false);
+        seek_markers.set_content_height(34);
 
         let seek_overlay = gtk4::Overlay::new();
         seek_overlay.set_hexpand(true);
-        seek_overlay.set_child(Some(&seek));
-        seek_overlay.add_overlay(&seek_markers);
+        seek_overlay.set_child(Some(&seek_markers));
+        seek_overlay.add_overlay(&seek);
+        seek_adj.connect_value_changed({
+            let area = seek_markers.clone();
+            move |_| area.queue_draw()
+        });
 
         let pos_label = gtk4::Label::new(Some("0:00"));
         pos_label.set_css_classes(&["lvideos-hud-time"]);
@@ -507,7 +477,6 @@ impl PlayerWin {
             .build();
 
         let left_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        left_row.set_hexpand(true);
         left_row.set_valign(gtk4::Align::Center);
         left_row.append(&ab_chip);
 
@@ -531,24 +500,33 @@ impl PlayerWin {
         for b in [&prev_btn, &next_btn] {
             b.bind_property("sensitive", b, "visible").sync_create().build();
         }
-        let mid_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        mid_row.append(&center_row);
-        mid_row.append(&vol_btn);
-        mid_row.append(&left_row);
-        mid_row.append(&right_row);
+        let start_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        start_row.append(&vol_btn);
+        start_row.append(&left_row);
+        let mid_row = gtk4::CenterBox::new();
+        mid_row.set_start_widget(Some(&start_row));
+        mid_row.set_center_widget(Some(&center_row));
+        mid_row.set_end_widget(Some(&right_row));
 
-        let controls_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        controls_box.set_css_classes(&["osd", "lvideos-osd-bar"]);
+        let controls_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        controls_box.set_css_classes(&["lvideos-osd-bar"]);
         controls_box.append(&seek_row);
         controls_box.append(&mid_row);
-
+        let clamp = adw::Clamp::builder()
+            .maximum_size(1000)
+            .tightening_threshold(900)
+            .margin_start(16)
+            .margin_end(16)
+            .margin_bottom(16)
+            .child(&controls_box)
+            .build();
 
         let bottom_revealer = gtk4::Revealer::builder()
             .transition_type(gtk4::RevealerTransitionType::SlideUp)
-            .transition_duration(180)
+            .transition_duration(240)
             .reveal_child(true)
             .valign(gtk4::Align::End)
-            .child(&controls_box)
+            .child(&clamp)
             .build();
 
         let video_overlay = gtk4::Overlay::new();
@@ -558,6 +536,7 @@ impl PlayerWin {
         video_overlay.add_overlay(&osd_revealer);
         video_overlay.add_overlay(&buffering_box);
         video_overlay.add_overlay(&top_revealer);
+        video_overlay.add_overlay(&top_right);
         video_overlay.add_overlay(&bottom_revealer);
 
         let player_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -646,8 +625,6 @@ impl PlayerWin {
 
         let chapter_times: Rc<RefCell<Vec<f64>>> = Rc::new(RefCell::new(Vec::new()));
         let ab_points: Rc<Cell<(Option<f64>, Option<f64>)>> = Rc::new(Cell::new((None, None)));
-        let thumb_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let thumb_cache = Rc::new(RefCell::new(ThumbCache::new()));
 
         let inner = Rc::new(Inner {
             window,
@@ -702,8 +679,9 @@ impl PlayerWin {
             last_seek: Cell::new(Instant::now() - Duration::from_secs(1)),
             hide_source: RefCell::new(None),
             osd_source,
-                    thumb_child,
-            thumb_cache,
+            frames: Frames::new(),
+            top_right,
+            fitted_path: RefCell::new(String::new()),
         });
 
         let this = Self(inner);
@@ -758,8 +736,7 @@ impl PlayerWin {
     pub fn prepare_close(&self) {
         self.record_current_recent();
         self.uninhibit();
-        kill_thumb_child(&self.0.thumb_child);
-        self.0.thumb_cache.borrow_mut().cleanup();
+        self.0.frames.cleanup();
     }
 
     fn record_current_recent(&self) {
@@ -809,9 +786,43 @@ impl PlayerWin {
             if dur <= 0.5 || w <= 16 {
                 return;
             }
-            let pad = 8.0_f64;
-            let track_w = (w as f64 - pad * 2.0).max(1.0);
-            let cy = h as f64 / 2.0;
+            let rect = i.seek.range_rect();
+            let pad = rect.x() as f64;
+            let track_w = (rect.width() as f64).max(1.0);
+            let hf = h as f64;
+            let cy = hf / 2.0;
+            let played = (i.seek_adj.value() / dur).clamp(0.0, 1.0) * track_w;
+
+            let _ = cr.save();
+            rounded(cr, pad, 0.0, track_w, hf, 9.0);
+            cr.clip();
+            if let Some(first) = i.frames.at(0.0) {
+                let tile_w = (hf * first.width() as f64 / first.height().max(1) as f64).max(8.0);
+                let n = (track_w / tile_w).ceil() as usize;
+                for j in 0..n {
+                    let x = pad + j as f64 * tile_w;
+                    let at = ((j as f64 + 0.5) * tile_w / track_w).min(1.0) * dur;
+                    if let Some(frame) = i.frames.at(at) {
+                        let _ = cr.save();
+                        cr.translate(x, 0.0);
+                        cr.scale(tile_w / frame.width() as f64, hf / frame.height() as f64);
+                        cr.set_source_pixbuf(&frame, 0.0, 0.0);
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                    }
+                }
+                cr.set_source_rgba(0.06, 0.07, 0.09, 0.66);
+                cr.rectangle(pad + played, 0.0, track_w - played, hf);
+                let _ = cr.fill();
+            } else {
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+                cr.rectangle(pad, cy - 3.0, track_w, 6.0);
+                let _ = cr.fill();
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+                cr.rectangle(pad, cy - 3.0, played, 6.0);
+                let _ = cr.fill();
+            }
+            let _ = cr.restore();
 
             // A-B loop range / markers
             let (a, b) = i.ab_points.get();
@@ -856,6 +867,61 @@ impl PlayerWin {
         });
     }
 
+    fn start_frames(&self, path: &str, duration: f64) {
+        self.0.frames.start(path, duration);
+        let weak = Rc::downgrade(&self.0);
+        glib::timeout_add_local(Duration::from_millis(250), move || {
+            let Some(i) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            i.seek_markers.queue_draw();
+            if i.frames.busy() && *i.current_path.borrow() != "" {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    /// Okno przyjmuje proporcje filmu, dzięki czemu nie ma czarnych pasów.
+    fn fit_window_to_video(&self) {
+        let i = &self.0;
+        let path = i.current_path.borrow().clone();
+        if path.is_empty()
+            || *i.fitted_path.borrow() == path
+            || i.window.is_fullscreen()
+            || i.window.is_maximized()
+            || i.split.shows_sidebar()
+        {
+            return;
+        }
+        let (Some(vw), Some(vh)) = (i.player.get_i64("dwidth"), i.player.get_i64("dheight")) else {
+            return;
+        };
+        let Some(monitor) = i
+            .window
+            .surface()
+            .and_then(|s| gdk::prelude::DisplayExt::monitor_at_surface(&s.display(), &s))
+        else {
+            return;
+        };
+        let geo = monitor.geometry();
+        let (w, h) = fit_size(
+            (vw as f64, vh as f64),
+            (i.window.width() as f64, i.window.height() as f64),
+            (geo.width() as f64 * 0.85, geo.height() as f64 * 0.85),
+        );
+        // Ramka okna (gdy kompozytor jej nie wydziela) nie może wchodzić w proporcje filmu.
+        let extra = |window: i32, video: i32| match window - video {
+            d @ 0..=32 if video > 0 => d,
+            _ => 0,
+        };
+        let extra_w = extra(i.window.width(), i.glarea.width());
+        let extra_h = extra(i.window.height(), i.glarea.height());
+        i.window.set_default_size(w + extra_w, h + extra_h);
+        *i.fitted_path.borrow_mut() = path;
+    }
+
     fn show_osd(&self, msg: &str) {
         self.0.osd_label.set_text(msg);
         self.0.osd_revealer.set_reveal_child(true);
@@ -883,9 +949,7 @@ impl PlayerWin {
         let id = glib::timeout_add_local_once(Duration::from_millis(HIDE_DELAY_MS), move || {
             if let Some(i) = weak.upgrade() {
                 if i.has_media.get() && i.playing.get() && !i.split.shows_sidebar() {
-                    if i.window.is_fullscreen() {
-                        i.top_revealer.set_reveal_child(false);
-                    }
+                    i.top_revealer.set_reveal_child(false);
                     i.bottom_revealer.set_reveal_child(false);
                     i.glarea
                         .set_cursor(gdk::Cursor::from_name("none", None).as_ref());
@@ -1093,18 +1157,14 @@ impl PlayerWin {
             thumb_pop.set_parent(&self.0.seek);
             thumb_pop.add_css_class("lvideos-thumb-pop");
 
-            let thumb_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-            let thumb_seq: Rc<Cell<u64>> = Rc::new(Cell::new(0));
             let seek_mot = gtk4::EventControllerMotion::new();
 
             let this_m = self.clone();
             let pop_m = thumb_pop.clone();
             let lbl_m = thumb_lbl.clone();
             let pic_m = thumb_pic.clone();
-            let timer_m = thumb_timer.clone();
-            let seq_m = thumb_seq.clone();
             // GTK powtarza „ruch” w tym samym punkcie po każdym przeliczeniu układu;
-            // bez tego filtra opóźnienie poniżej nigdy by nie minęło.
+            // takie powtórki pomijamy.
             let last_x = Rc::new(Cell::new(f64::NAN));
             let last_x_leave = last_x.clone();
             seek_mot.connect_motion(move |_, x, _| {
@@ -1112,12 +1172,13 @@ impl PlayerWin {
                     return;
                 }
                 let dur = this_m.0.duration.get();
-                let w = this_m.0.seek.width() as f64;
+                let track = this_m.0.seek.range_rect();
+                let w = track.width() as f64;
                 if dur <= 0.5 || w <= 4.0 {
                     pop_m.popdown();
                     return;
                 }
-                let frac = (x / w).clamp(0.0, 1.0);
+                let frac = ((x - track.x() as f64) / w).clamp(0.0, 1.0);
                 let target_s = frac * dur;
                 let total = target_s.round() as u64;
                 let h = total / 3600;
@@ -1129,93 +1190,22 @@ impl PlayerWin {
                     lbl_m.set_text(&format!("{m}:{s:02}"));
                 }
                 pop_m.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, 0, 1, 1)));
+                match this_m.0.frames.at(target_s) {
+                    Some(frame) => {
+                        #[allow(deprecated)] // zamiennik wymagałby ręcznego kopiowania pikseli
+                        pic_m.set_paintable(Some(&gdk::Texture::for_pixbuf(&frame)));
+                        pic_m.set_visible(true);
+                    }
+                    None => pic_m.set_visible(false),
+                }
                 if !pop_m.is_visible() {
                     pop_m.popup();
                 }
-
-                if let Some(id) = timer_m.borrow_mut().take() {
-                    id.remove();
-                }
-                let next_seq = seq_m.get().wrapping_add(1);
-                seq_m.set(next_seq);
-
-                let this_d = this_m.clone();
-                let pic_d = pic_m.clone();
-                let seq_d = seq_m.clone();
-                let timer_d = timer_m.clone();
-                let id = glib::timeout_add_local_once(Duration::from_millis(85), move || {
-                    *timer_d.borrow_mut() = None;
-                    let path = this_d.0.current_path.borrow().clone();
-                    if path.is_empty() || path.contains("://") {
-                        return;
-                    }
-                    let bucket = (target_s as u64) / THUMB_BUCKET_SECS;
-                    let cache_key = (path.clone(), bucket);
-                    if let Some(cached) = this_d.0.thumb_cache.borrow().get(&cache_key) {
-                        if seq_d.get() == next_seq {
-                            pic_d.set_filename(Some(&cached));
-                        }
-                        return;
-                    }
-                    let cache_dir = this_d.0.thumb_cache.borrow().dir.clone();
-                    let out = cache_dir.join(format!("thumb-{next_seq}.jpg"));
-                    let out_c = out.clone();
-                    let seek_s = (bucket * THUMB_BUCKET_SECS) as f64;
-                    let child_slot = this_d.0.thumb_child.clone();
-                    let cache_ref = this_d.0.thumb_cache.clone();
-                    glib::MainContext::default().spawn_local(async move {
-                        let ok = gio::spawn_blocking(move || {
-                            kill_thumb_child(&child_slot);
-                            let _ = std::fs::create_dir_all(&cache_dir);
-                            let child = match std::process::Command::new("ffmpeg")
-                                .args([
-                                    "-loglevel", "error",
-                                    "-ss", &format!("{seek_s:.2}"),
-                                    "-i", &path,
-                                    "-frames:v", "1",
-                                    "-q:v", "6",
-                                    "-vf", "scale=240:-1",
-                                    "-y",
-                                ])
-                                .arg(&out_c)
-                                .spawn()
-                            {
-                                Ok(c) => c,
-                                Err(_) => return false,
-                            };
-                            *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-                            let status = {
-                                let mut guard = child_slot.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.take().and_then(|mut c| c.wait().ok())
-                            };
-                            status.is_some_and(|st| st.success())
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if ok {
-                            cache_ref.borrow_mut().insert(cache_key, out.clone());
-                            if seq_d.get() == next_seq {
-                                pic_d.set_filename(Some(&out));
-                            }
-                        } else {
-                            let _ = std::fs::remove_file(&out);
-                        }
-                    });
-                });
-                *timer_m.borrow_mut() = Some(id);
             });
 
             let pop_l = thumb_pop.clone();
-            let timer_l = thumb_timer.clone();
-            let seq_l = thumb_seq.clone();
-            let child_l = self.0.thumb_child.clone();
             seek_mot.connect_leave(move |_| {
                 last_x_leave.set(f64::NAN);
-                seq_l.set(seq_l.get().wrapping_add(1));
-                if let Some(id) = timer_l.borrow_mut().take() {
-                    id.remove();
-                }
-                kill_thumb_child(&child_l);
                 pop_l.popdown();
             });
             self.0.seek.add_controller(seek_mot);
@@ -1372,9 +1362,7 @@ impl PlayerWin {
             let id = glib::timeout_add_local_once(Duration::from_millis(450), move || {
                 if let Some(i) = weak.upgrade() {
                     if i.has_media.get() && i.playing.get() && !i.split.shows_sidebar() {
-                        if i.window.is_fullscreen() {
-                            i.top_revealer.set_reveal_child(false);
-                        }
+                        i.top_revealer.set_reveal_child(false);
                         i.bottom_revealer.set_reveal_child(false);
                     }
                     *i.hide_source.borrow_mut() = None;
@@ -1385,7 +1373,7 @@ impl PlayerWin {
         self.0.glarea.add_controller(motion);
 
         // Keep HUD open while hovering bottom/top controls; schedule hide on leave
-        for revealer in [&self.0.bottom_revealer, &self.0.top_revealer] {
+        for revealer in [&self.0.bottom_revealer, &self.0.top_revealer, &self.0.top_right] {
             let hud_mot = gtk4::EventControllerMotion::new();
             let t_enter = self.clone();
             hud_mot.connect_enter(move |_, _, _| {
@@ -1666,7 +1654,8 @@ impl PlayerWin {
         self.0.recent_flow.remove_all();
         let items = store::load_recent();
         self.0.recent_group.set_visible(!items.is_empty());
-        let dir = self.0.thumb_cache.borrow().dir.clone();
+        let dir = self.0.frames.dir().to_path_buf();
+        let _ = std::fs::create_dir_all(&dir);
         for item in items.into_iter().take(6) {
             let card = recent_card(&item, &dir);
             let this = self.clone();
@@ -1822,6 +1811,7 @@ impl PlayerWin {
                     let dur = i.player.get_f64("duration").unwrap_or(0.0);
                     i.pos.set(pos);
                     i.duration.set(dur);
+                    self.start_frames(&path, dur);
                     i.seek_adj.set_upper(dur.max(1.0));
                     i.seek_adj.set_value(pos);
                     self.update_time_labels();
@@ -1837,6 +1827,11 @@ impl PlayerWin {
                 }
                 PlayerEvent::PlaybackRestart => {
                     i.buffering_box.set_visible(false);
+                    // Po przełączeniu z ekranu startowego obraz dostaje rozmiar dopiero za chwilę.
+                    let this = self.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                        this.fit_window_to_video();
+                    });
                     let badge = i.player.media_badge();
                     i.badge_label.set_text(&badge);
                     i.badge_label.set_visible(!badge.is_empty());
@@ -1999,11 +1994,22 @@ fn recent_card(item: &store::RecentItem, cache: &std::path::Path) -> gtk4::Butto
         .build()
 }
 
-fn kill_thumb_child(slot: &Arc<Mutex<Option<Child>>>) {
-    if let Some(mut child) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+/// Rozmiar o proporcjach filmu i zbliżonej powierzchni co obecne okno, mieszczący się w `max`.
+fn fit_size(video: (f64, f64), window: (f64, f64), max: (f64, f64)) -> (i32, i32) {
+    let aspect = (video.0 / video.1.max(1.0)).clamp(0.4, 4.0);
+    let mut w = (window.0 * window.1 * aspect).sqrt().max(720.0);
+    w = w.min(max.0).min(max.1 * aspect);
+    (w.round() as i32, (w / aspect).round() as i32)
+}
+
+fn rounded(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
+    cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
+    cr.arc(x + r, y + r, r, PI, PI + FRAC_PI_2);
+    cr.close_path();
 }
 
 fn icon_text_button(icon: &str, text: &str) -> gtk4::Button {
@@ -2143,4 +2149,17 @@ fn pick_sub_dialog(win: &adw::ApplicationWindow, player: &Rc<Player>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_size;
+
+    #[test]
+    fn window_takes_video_aspect() {
+        let (w, h) = fit_size((1280.0, 720.0), (1140.0, 680.0), (1632.0, 918.0));
+        assert!((w as f64 / h as f64 - 16.0 / 9.0).abs() < 0.01);
+        let (w, h) = fit_size((1080.0, 1920.0), (1140.0, 680.0), (1632.0, 918.0));
+        assert!(h <= 918 && (w as f64 / h as f64 - 0.5625).abs() < 0.01);
+    }
 }

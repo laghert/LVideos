@@ -23,40 +23,35 @@
     margin-top: 6px;
 }
 
-.lvideos-topbar {
-    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.45) 60%, transparent);
-    padding-bottom: 20px;
-}
-
-.lvideos-topbar headerbar {
-    background: transparent;
-    box-shadow: none;
+.lvideos-pill,
+.lvideos-osd-bar {
+    background: rgba(16, 18, 23, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
     color: rgba(255, 255, 255, 0.92);
 }
 
-.lvideos-topbar headerbar button {
-    border-radius: 10px;
+.lvideos-pill {
+    border-radius: 999px;
+    margin: 14px 16px;
+    padding: 3px 8px 3px 16px;
+    min-height: 38px;
+}
+
+.lvideos-pill windowtitle { margin: 0 8px; }
+.lvideos-pill windowtitle .subtitle { font-size: 0; }
+
+.lvideos-pill button {
     background-color: transparent;
-    border: none;
     box-shadow: none;
-    color: rgba(255, 255, 255, 0.88);
+    color: rgba(255, 255, 255, 0.9);
 }
 
-.lvideos-topbar headerbar button:hover {
-    background-color: rgba(255, 255, 255, 0.12);
-    color: #ffffff;
-}
-
-.lvideos-topbar headerbar button:active {
-    background-color: rgba(255, 255, 255, 0.18);
-}
+.lvideos-pill button:hover { background-color: rgba(255, 255, 255, 0.12); }
 
 .lvideos-osd-bar {
-    background: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0.55) 55%, transparent);
-    border: none;
-    box-shadow: none;
-    border-radius: 0;
-    padding: 40px 20px 14px 20px;
+    border-radius: 22px;
+    padding: 12px 18px 10px 18px;
 }
 
 .lvideos-osd-bar button {
@@ -79,26 +74,28 @@
     background-color: rgba(255, 255, 255, 0.18);
 }
 
-.lvideos-seek trough,
 .lvideos-osd-bar scale trough {
     min-height: 4px;
     border-radius: 999px;
     background-color: rgba(255, 255, 255, 0.16);
 }
 
-.lvideos-seek highlight,
 .lvideos-osd-bar scale highlight {
     border-radius: 999px;
     background-color: @accent_bg_color;
 }
 
-.lvideos-seek slider,
-.lvideos-osd-bar scale slider {
-    min-width: 12px;
-    min-height: 12px;
-    border-radius: 999px;
+/* Suwak leży na rysunku z klatkami: tor jest przezroczysty, widać tylko kreskę. */
+.lvideos-osd-bar scale.lvideos-seek { padding: 0 6px; margin: 0; min-height: 34px; }
+.lvideos-osd-bar scale.lvideos-seek trough { min-height: 34px; background: transparent; }
+.lvideos-osd-bar scale.lvideos-seek highlight { background: transparent; }
+.lvideos-osd-bar scale.lvideos-seek slider {
+    min-width: 3px;
+    min-height: 34px;
+    margin: 0 -1px;
+    border-radius: 3px;
     background-color: #ffffff;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.6);
 }
 
 .lvideos-duration {
@@ -174,11 +171,6 @@ popover.lvideos-thumb-pop > contents {
     color: #101014;
 }
 .lvideos-osd-bar button.lvideos-play:hover { background-color: alpha(#ffffff, 0.86); color: #101014; }
-.lvideos-seek trough { transition: min-height 140ms ease-out; }
-.lvideos-seek:hover trough { min-height: 7px; }
-.lvideos-seek slider { transition: min-width 140ms ease-out, min-height 140ms ease-out; }
-.lvideos-seek:hover slider { min-width: 15px; min-height: 15px; }
-
 .lvideos-card-art { border-radius: 10px; background: alpha(currentColor, 0.07); }
 .lvideos-card-title { font-weight: 600; }
 .lvideos-card-progress trough,
