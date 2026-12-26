@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use zbus::blocking::Connection;
 use zbus::interface;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
@@ -236,13 +235,14 @@ impl PlayerIface {
 
 pub struct Mpris {
     state: Shared,
-    conn: Option<Connection>,
+    signal_tx: Sender<()>,
 }
 
 impl Mpris {
     pub fn start(wakeup: impl Fn() + Send + 'static) -> (Self, Receiver<Cmd>) {
         let (tx, rx) = channel();
         let (wake_tx, wake_rx) = channel::<Cmd>();
+        let (signal_tx, signal_rx) = channel::<()>();
         let state = Arc::new(Mutex::new(State {
             rate: 1.0,
             volume: 100.0,
@@ -261,22 +261,46 @@ impl Mpris {
             })
             .ok();
 
-        let conn = zbus::blocking::connection::Builder::session()
-            .and_then(|b| b.name(BUS_NAME))
-            .and_then(|b| b.serve_at(PATH, Root { tx: wake_tx.clone() }))
-            .and_then(|b| {
-                b.serve_at(
-                    PATH,
-                    PlayerIface {
-                        tx: wake_tx,
-                        state: state.clone(),
-                    },
-                )
+        let state_bg = state.clone();
+        std::thread::Builder::new()
+            .name("mpris-dbus".into())
+            .spawn(move || {
+                let Ok(conn) = zbus::blocking::connection::Builder::session()
+                    .and_then(|b| b.name(BUS_NAME))
+                    .and_then(|b| b.serve_at(PATH, Root { tx: wake_tx.clone() }))
+                    .and_then(|b| {
+                        b.serve_at(
+                            PATH,
+                            PlayerIface {
+                                tx: wake_tx,
+                                state: state_bg,
+                            },
+                        )
+                    })
+                    .and_then(|b| b.build())
+                else {
+                    return;
+                };
+
+                while signal_rx.recv().is_ok() {
+                    // Coalesce bursts of updates into a single signal emission.
+                    while signal_rx.try_recv().is_ok() {}
+                    let server = conn.object_server();
+                    if let Ok(iface) = server.interface::<_, PlayerIface>(PATH) {
+                        let emitter = iface.signal_emitter();
+                        let _ = zbus::block_on(async {
+                            let p = iface.get();
+                            let _ = p.playback_status_changed(emitter).await;
+                            let _ = p.metadata_changed(emitter).await;
+                            let _ = p.can_go_next_changed(emitter).await;
+                            let _ = p.can_go_previous_changed(emitter).await;
+                        });
+                    }
+                }
             })
-            .and_then(|b| b.build())
             .ok();
 
-        (Self { state, conn }, rx)
+        (Self { state, signal_tx }, rx)
     }
 
     pub fn update(&self, next: State) {
@@ -293,19 +317,7 @@ impl Mpris {
             changed
         };
         if changed {
-            if let Some(conn) = &self.conn {
-                let server = conn.object_server();
-                if let Ok(iface) = server.interface::<_, PlayerIface>(PATH) {
-                    let emitter = iface.signal_emitter();
-                    let _ = zbus::block_on(async {
-                        let p = iface.get();
-                        let _ = p.playback_status_changed(emitter).await;
-                        let _ = p.metadata_changed(emitter).await;
-                        let _ = p.can_go_next_changed(emitter).await;
-                        let _ = p.can_go_previous_changed(emitter).await;
-                    });
-                }
-            }
+            let _ = self.signal_tx.send(());
         }
     }
 }

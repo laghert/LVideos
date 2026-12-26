@@ -1,62 +1,178 @@
+/* LVideos — Libadwaita-compatible styling with dark cinema HUD overlays. */
+
 .lvideos-video-bg {
     background-color: #000000;
 }
 
-.lvideos-topbar {
-    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0));
-    padding-bottom: 16px;
+.lvideos-hero-icon {
+    opacity: 0.96;
 }
 
-.lvideos-topbar headerbar {
-    background: transparent;
-    box-shadow: none;
-    color: #ffffff;
+.lvideos-hero-title {
+    font-size: 32px;
+    font-weight: 800;
+    color: @window_fg_color;
 }
 
-.lvideos-controls {
-    background-color: rgba(24, 24, 28, 0.82);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 16px;
-    padding: 10px 14px;
-    margin: 0 18px 18px 18px;
-    color: #ffffff;
+.lvideos-hero-subtitle {
+    font-size: 14px;
+    color: alpha(@window_fg_color, 0.72);
 }
 
-.lvideos-osd {
-    background-color: rgba(24, 24, 28, 0.88);
+.lvideos-open-row {
+    margin-top: 6px;
+}
+
+.lvideos-pill,
+.lvideos-osd-bar {
+    background: rgba(16, 18, 23, 0.82);
     border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.lvideos-pill {
     border-radius: 999px;
-    padding: 8px 18px;
+    margin: 14px 16px;
+    padding: 3px 8px 3px 16px;
+    min-height: 38px;
+}
+
+.lvideos-pill windowtitle { margin: 0 8px; }
+.lvideos-pill windowtitle .subtitle { font-size: 0; }
+
+.lvideos-pill button {
+    background-color: transparent;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.9);
+}
+
+.lvideos-pill button:hover { background-color: rgba(255, 255, 255, 0.12); }
+
+.lvideos-osd-bar {
+    border-radius: 22px;
+    padding: 12px 18px 10px 18px;
+}
+
+.lvideos-osd-bar button {
+    border-radius: 9px;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 4px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: rgba(255, 255, 255, 0.92);
+}
+
+.lvideos-osd-bar button:hover {
+    background-color: rgba(255, 255, 255, 0.12);
     color: #ffffff;
+}
+
+.lvideos-osd-bar button:active {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.lvideos-osd-bar scale trough {
+    min-height: 4px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.lvideos-osd-bar scale highlight {
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+}
+
+/* Suwak leży na rysunku z klatkami: tor jest przezroczysty, widać tylko kreskę. */
+.lvideos-osd-bar scale.lvideos-seek { padding: 0 6px; margin: 0; min-height: 34px; }
+.lvideos-osd-bar scale.lvideos-seek trough { min-height: 34px; background: transparent; }
+.lvideos-osd-bar scale.lvideos-seek highlight { background: transparent; }
+.lvideos-osd-bar scale.lvideos-seek slider {
+    min-width: 3px;
+    min-height: 34px;
+    margin: 0 -1px;
+    border-radius: 3px;
+    background-color: #ffffff;
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.6);
+}
+
+.lvideos-duration {
+    min-height: 0;
+    min-width: 0;
+    padding: 2px 6px;
+}
+
+.lvideos-osd-pill {
+    background: rgba(24, 26, 32, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    border-radius: 12px;
+    padding: 8px 16px;
     font-weight: 600;
+    color: rgba(255, 255, 255, 0.93);
 }
 
 .lvideos-badge {
-    background-color: rgba(255, 255, 255, 0.12);
-    border-radius: 999px;
-    padding: 2px 10px;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: none;
+    border-radius: 7px;
+    padding: 2px 8px;
     font-size: 11px;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.85);
+    color: rgba(255, 255, 255, 0.78);
 }
 
 .lvideos-ab-chip {
-    background-color: rgba(245, 194, 17, 0.22);
-    border: 1px solid rgba(245, 194, 17, 0.55);
-    border-radius: 999px;
-    padding: 2px 10px;
+    background-color: rgba(245, 194, 17, 0.18);
+    border-radius: 7px;
+    padding: 2px 9px;
     font-size: 11px;
     font-weight: 600;
     color: #f9f06b;
 }
 
 .lvideos-sidebar {
-    background-color: @window_bg_color;
-    border-left: 1px solid @borders;
+    background-color: @view_bg_color;
+    border-left: 1px solid alpha(@window_fg_color, 0.10);
 }
 
-.lvideos-time {
+.lvideos-time,
+.lvideos-hud-time,
+.lvideos-num {
     font-variant-numeric: tabular-nums;
     font-size: 12px;
     font-weight: 600;
 }
+
+.lvideos-time,
+.lvideos-hud-time {
+    color: rgba(255, 255, 255, 0.85);
+}
+
+.lvideos-num {
+    color: @window_fg_color;
+}
+
+popover.lvideos-thumb-pop > contents {
+    background: rgba(24, 26, 32, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.48);
+    border-radius: 12px;
+    padding: 6px;
+}
+
+.lvideos-osd-bar button.lvideos-play {
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 999px;
+    background-color: #ffffff;
+    color: #101014;
+}
+.lvideos-osd-bar button.lvideos-play:hover { background-color: alpha(#ffffff, 0.86); color: #101014; }
+.lvideos-card-art { border-radius: 10px; background: alpha(currentColor, 0.07); }
+.lvideos-card-title { font-weight: 600; }
+.lvideos-card-progress trough,
+.lvideos-card-progress progress { min-height: 4px; border-radius: 0; }
+.lvideos-card-progress trough { background: rgba(0, 0, 0, 0.55); }

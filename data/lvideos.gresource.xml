@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <gresources>
   <gresource prefix="/dev/crystalde/LVideos/icons">
-    <file alias="scalable/apps/dev.crystalde.LVideos.svg" compressed="true">icons/hicolor/scalable/apps/dev.crystalde.LVideos.svg</file>
-    <file alias="scalable/actions/dev.crystalde.LVideos-symbolic.svg" compressed="true">icons/hicolor/scalable/actions/dev.crystalde.LVideos-symbolic.svg</file>
+    <file alias="dev.crystalde.LVideos.svg" compressed="true">icons/hicolor/scalable/apps/dev.crystalde.LVideos.svg</file>
+    <file alias="dev.crystalde.LVideos-symbolic.svg" compressed="true">icons/hicolor/scalable/actions/dev.crystalde.LVideos-symbolic.svg</file>
+    <file alias="lvideos-frame-step-back-symbolic.svg" compressed="true">icons/hicolor/scalable/actions/lvideos-frame-step-back-symbolic.svg</file>
+    <file alias="lvideos-frame-step-forward-symbolic.svg" compressed="true">icons/hicolor/scalable/actions/lvideos-frame-step-forward-symbolic.svg</file>
   </gresource>
 </gresources>
